@@ -1630,6 +1630,9 @@ function buildStartupInfo(opts: {
   const projectSkillsDir = join(opts.cwd, '.pi', 'skills')
   pushSkillFromRoot(projectSkillsDir)
 
+  const projectAgentsSkillsDir = join(opts.cwd, '.agents', 'skills')
+  if (projectAgentsSkillsDir !== legacyAgentsSkillsDir) pushSkillFromRoot(projectAgentsSkillsDir)
+
   addSection('Skills', skillsItems)
 
   // Prompts
