@@ -52,6 +52,7 @@ function stripAnsi(s: string): string {
 
 type PiRpcCommand =
   | { type: 'prompt'; id?: string; message: string; images?: unknown[] }
+  | { type: 'steer'; id?: string; message: string; images?: unknown[] }
   | { type: 'abort'; id?: string }
   | { type: 'get_state'; id?: string }
   // Model
@@ -381,6 +382,11 @@ export class PiRpcProcess {
     const disposition =
       res.data && typeof res.data === 'object' && 'disposition' in res.data ? res.data.disposition : undefined
     return disposition === 'started' || disposition === 'queued' || disposition === 'handled' ? disposition : undefined
+  }
+
+  async steer(message: string, images: unknown[] = []): Promise<void> {
+    const res = await this.request({ type: 'steer', message, images })
+    if (!res.success) throw new Error(`pi steer failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
 
   async abort(): Promise<void> {
