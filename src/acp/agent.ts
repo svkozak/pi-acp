@@ -159,6 +159,9 @@ export class PiAcpAgent implements ACPAgent {
   // Remember recent session cwd and use it as the default filter.
   private lastSessionCwd: string | null = null
 
+  // Whether the client advertised form elicitation at initialize.
+  private clientFormElicitation = false
+
   constructor(conn: AgentSideConnection, _config?: unknown) {
     this.conn = conn
     void _config
@@ -262,7 +265,8 @@ export class PiAcpAgent implements ACPAgent {
         cwd,
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
-        proc
+        proc,
+        formElicitation: this.clientFormElicitation
       })
       if (opts?.announce !== false) session.announce()
 
@@ -287,6 +291,7 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
+    this.clientFormElicitation = Boolean(params.clientCapabilities?.elicitation?.form)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -334,7 +339,8 @@ export class PiAcpAgent implements ACPAgent {
       cwd: params.cwd,
       mcpServers: params.mcpServers,
       conn: this.conn,
-      piCommand: process.env.PI_ACP_PI_COMMAND
+      piCommand: process.env.PI_ACP_PI_COMMAND,
+      formElicitation: this.clientFormElicitation
     })
 
     // Fetch state + models once (parallel) to reduce startup latency.

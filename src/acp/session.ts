@@ -19,6 +19,7 @@ import {
   type PiSessionStats
 } from '../pi-rpc/process.js'
 import { toPromptError } from './prompt-error.js'
+import { buildExtensionUiForm } from './extension-ui-form.js'
 import { SessionStore } from './session-store.js'
 import {
   bashCommand,
@@ -39,6 +40,7 @@ type SessionCreateParams = {
   mcpServers: McpServer[]
   conn: AgentSideConnection
   piCommand?: string
+  formElicitation?: boolean
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
@@ -70,6 +72,7 @@ const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
 ]
 const EXTENSION_UI_RAW_INPUT_KEYS = ['title', 'message', 'options', 'placeholder', 'prefill'] as const
 const CHOICE_OPTION_PREFIX = 'choice-'
+const METHOD_NOT_FOUND = -32601
 
 /**
  * Map pi's `stats.contextUsage` to an ACP `usage_update`. Returns null whenever pi
@@ -285,7 +288,8 @@ export class SessionManager {
       proc,
       conn: params.conn,
       autoTitle: true,
-      announced: false
+      announced: false,
+      formElicitation: params.formElicitation
     })
 
     this.sessions.set(sessionId, session)
@@ -316,7 +320,8 @@ export class SessionManager {
       proc: params.proc,
       conn: params.conn,
       autoTitle: false,
-      announced: false
+      announced: false,
+      formElicitation: params.formElicitation
     })
 
     this.sessions.set(sessionId, session)
@@ -345,6 +350,9 @@ export class PiAcpSession {
 
   readonly proc: PiRpcProcess
   private readonly conn: AgentSideConnection
+
+  // True while the client can render form elicitation. Cleared if it turns out it can't.
+  private formElicitation: boolean
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -428,6 +436,7 @@ export class PiAcpSession {
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean
+    formElicitation?: boolean
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -437,6 +446,7 @@ export class PiAcpSession {
     this.initialTitlePending = opts.autoTitle ?? false
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
+    this.formElicitation = opts.formElicitation ?? false
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
@@ -1468,13 +1478,18 @@ export class PiAcpSession {
       if (this.disposed || this.terminalError) return
     }
 
-    if (method === 'select') {
-      await this.withToolCallsHeldForDialog(() => this.handleExtensionSelect(ev, id))
+    if (method === 'select' || method === 'confirm') {
+      await this.withToolCallsHeldForDialog(async () => {
+        if (this.formElicitation) {
+          const approved = await this.tryExtensionForm(ev, id, method)
+          if (approved !== null) return approved
+        }
+        return method === 'select' ? this.handleExtensionSelect(ev, id) : this.handleExtensionConfirm(ev, id)
+      })
       return
     }
 
-    if (method === 'confirm') {
-      await this.withToolCallsHeldForDialog(() => this.handleExtensionConfirm(ev, id))
+    if (this.formElicitation && (await this.tryExtensionForm(ev, id, method)) !== null) {
       return
     }
 
@@ -1501,6 +1516,36 @@ export class PiAcpSession {
     }
 
     await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+  }
+
+  /**
+   * Ask a form-capable client the dialog as a form. Returns null when the caller should
+   * use the permission bridge instead (not expressible as a form, or the client abstained).
+   * Otherwise returns whether the dialog was approved.
+   */
+  private async tryExtensionForm(ev: PiRpcEvent, id: string, method: string | null): Promise<boolean | null> {
+    const form = method ? buildExtensionUiForm(this.sessionId, method, ev) : null
+    if (!form) {
+      return null
+    }
+
+    await this.flushEmits()
+    let res: Awaited<ReturnType<AgentSideConnection['unstable_createElicitation']>>
+    try {
+      res = await this.conn.unstable_createElicitation(form.request)
+    } catch (e) {
+      if (e instanceof RequestError && e.code === METHOD_NOT_FOUND) {
+        // -32601 means this client can't do forms after all; stop asking.
+        this.formElicitation = false
+        return null
+      }
+      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return false
+    }
+
+    const answer = res.action === 'accept' ? form.answer(res.content) : null
+    await this.proc.sendExtensionUiResponse(answer ? { id, ...answer } : { id, cancelled: true })
+    return answer !== null && (!('confirmed' in answer) || answer.confirmed)
   }
 
   private async handleExtensionSelect(ev: PiRpcEvent, id: string): Promise<boolean> {
