@@ -37,12 +37,12 @@ test('isSubagentLaunchArgs allows launches and resume but skips management actio
 })
 
 test('extractSubagentRun parses single, workflow, and async runs and deduplicates shared sessionFile', () => {
-  const management = extractSubagentRun('tc-mgmt', {
+  const management = extractSubagentRun({
     details: { mode: 'management', results: [{ agent: 'scout' }] }
   })
   assert.equal(management, null)
 
-  const singleWithWorkflowChild = extractSubagentRun('tc-1', {
+  const singleWithWorkflowChild = extractSubagentRun({
     details: {
       mode: 'single',
       progress: [
@@ -73,7 +73,7 @@ test('extractSubagentRun parses single, workflow, and async runs and deduplicate
   assert.equal(singleWithWorkflowChild.children[0].sessionFile, '/tmp/child-1.jsonl')
   assert.equal(singleWithWorkflowChild.children[0].sessionName, 'Inspect auth')
 
-  const asyncLaunch = extractSubagentRun('tc-async', {
+  const asyncLaunch = extractSubagentRun({
     details: {
       mode: 'single',
       asyncDir: '/tmp/async-run-1',
