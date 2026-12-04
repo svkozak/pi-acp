@@ -272,7 +272,9 @@ function createSnapshotCollector() {
     const byIndex = snapshot.index !== undefined ? indexToKey.get(snapshot.index) : undefined
     let key = byFile ?? (sameSession(byIndex, snapshot.sessionFile) ? byIndex : undefined) ?? preferredKey
     if (!byFile && !sameSession(key, snapshot.sessionFile)) {
-      key = String(byKey.size)
+      let next = byKey.size
+      while (byKey.has(String(next))) next += 1
+      key = String(next)
     }
     const merged = mergeChildSnapshot(byKey.get(key), { ...snapshot, key })
     byKey.set(key, merged)

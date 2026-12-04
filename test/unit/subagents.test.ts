@@ -84,6 +84,25 @@ test('extractSubagentRun parses single, workflow, and async runs and deduplicate
   assert.ok(asyncLaunch)
   assert.equal(asyncLaunch.asyncDir, '/tmp/async-run-1')
   assert.deepEqual(asyncLaunch.children, [])
+
+  const sparseCollision = extractSubagentRun({
+    details: {
+      mode: 'parallel',
+      results: [{ index: 1, agent: 'scout', sessionFile: '/tmp/a.jsonl', exitCode: 0 }],
+      workflowChildren: {
+        children: [{ childId: 'wf-b', index: 1, agent: 'worker', sessionFile: '/tmp/b.jsonl', state: 'running' }]
+      }
+    }
+  })
+  assert.ok(sparseCollision)
+  assert.equal(sparseCollision.children.length, 2)
+  assert.deepEqual(
+    sparseCollision.children.map(c => [c.key, c.sessionFile]),
+    [
+      ['1', '/tmp/a.jsonl'],
+      ['2', '/tmp/b.jsonl']
+    ]
+  )
 })
 
 test('readAsyncSubagentStatus reads steps, workflowChildren, and single-child fallback', () => {
