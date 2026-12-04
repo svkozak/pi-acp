@@ -28,7 +28,7 @@ import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
+import { indexPiToolCalls, normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
@@ -976,6 +976,7 @@ export class PiAcpAgent implements ACPAgent {
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
+    const toolCallArguments = new Map<string, unknown>()
 
     for (const m of messages) {
       const role = String(m?.role ?? '')
@@ -994,6 +995,7 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (role === 'assistant') {
+        indexPiToolCalls(toolCallArguments, m?.content)
         const text = normalizePiAssistantText(m?.content)
         if (text) {
           await this.conn.sessionUpdate({
@@ -1012,6 +1014,8 @@ export class PiAcpAgent implements ACPAgent {
         const isError = Boolean((m as any)?.isError)
         const isBash = isBashTool(toolName)
 
+        const args = toolCallArguments.get(toolCallId)
+
         if (isBash) {
           const text = bashResultText(m)
           await this.conn.sessionUpdate({
@@ -1019,11 +1023,12 @@ export class PiAcpAgent implements ACPAgent {
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: bashCommand(m) ?? toolName,
+              title: bashCommand(args) ?? toolName,
               kind: 'execute',
               status: 'completed',
               content: bashTerminalContent(toolCallId),
-              _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
+              _meta: bashTerminalInfoMeta(toolCallId, params.cwd),
+              ...(args !== undefined ? { rawInput: args } : {})
             }
           })
 
@@ -1051,7 +1056,7 @@ export class PiAcpAgent implements ACPAgent {
             title: toolName,
             kind: toolName === 'read' ? 'read' : toolName === 'write' || toolName === 'edit' ? 'edit' : 'other',
             status: 'completed',
-            rawInput: null,
+            rawInput: args ?? null,
             rawOutput: m
           }
         })
