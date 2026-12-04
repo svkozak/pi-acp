@@ -20,7 +20,7 @@ import {
 import { maybeAuthRequiredError } from './auth-required.js'
 import { SessionStore } from './session-store.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
-import { SubagentTracker, type ResumableAsyncSubagentRun, type SubagentNotificationUpdate } from './subagents.js'
+import { SubagentTracker, type SubagentNotificationUpdate } from './subagents.js'
 import {
   bashCommand,
   bashExitCode,
@@ -41,7 +41,6 @@ type SessionCreateParams = {
   fileCommands?: import('./slash-commands.js').FileSlashCommand[]
   piCommand?: string
   supportsSubagents?: boolean
-  subagentPollIntervalMs?: number
 }
 
 export type StopReason = 'end_turn' | 'cancelled' | 'error'
@@ -237,8 +236,7 @@ export class SessionManager {
       conn: params.conn,
       fileCommands: params.fileCommands ?? [],
       autoTitle: true,
-      supportsSubagents: params.supportsSubagents,
-      subagentPollIntervalMs: params.subagentPollIntervalMs
+      supportsSubagents: params.supportsSubagents
     })
 
     this.sessions.set(sessionId, session)
@@ -267,8 +265,7 @@ export class SessionManager {
       conn: params.conn,
       fileCommands: params.fileCommands ?? [],
       autoTitle: false,
-      supportsSubagents: params.supportsSubagents,
-      subagentPollIntervalMs: params.subagentPollIntervalMs
+      supportsSubagents: params.supportsSubagents
     })
 
     this.sessions.set(sessionId, session)
@@ -355,8 +352,15 @@ export class PiAcpSession {
     this.subagents?.dispose()
   }
 
-  resumeSubagents(runs: ResumableAsyncSubagentRun[]): void {
-    this.subagents?.resumeAsyncRuns(runs)
+  /** Replays a recorded `subagent` tool call during `session/load`, in order with the parent's history. */
+  async replaySubagentCall(toolCallId: string, args: unknown, result: unknown): Promise<void> {
+    this.subagents?.replay(toolCallId, args, result)
+    await this.flushEmits()
+  }
+
+  /** Call once `session/load` has been answered: work state sent before that counts as history. */
+  resumeSubagents(): void {
+    this.subagents?.resume()
   }
 
   setStartupInfo(text: string) {

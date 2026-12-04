@@ -15,7 +15,6 @@ import {
   type PromptResponse,
   type SessionConfigOption,
   type SessionInfo,
-  type SessionUpdate,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
@@ -27,12 +26,7 @@ import {
 import { getAuthMethods } from './auth.js'
 import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
-import {
-  clientSupportsSubagents,
-  isSubagentTool,
-  replaySubagentToolResult,
-  type ResumableAsyncSubagentRun
-} from './subagents.js'
+import { clientSupportsSubagents, isSubagentTool } from './subagents.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
@@ -249,9 +243,7 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
-    // Over stdio, src/index.ts wraps the stream with preserveSubagentsCapabilityStream so
-    // clientCapabilities.subagents survives SDK initialize validation before this check.
-    this.supportsSubagents = clientSupportsSubagents((params as { clientCapabilities?: unknown }).clientCapabilities)
+    this.supportsSubagents = clientSupportsSubagents(params.clientCapabilities)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -989,8 +981,7 @@ export class PiAcpAgent implements ACPAgent {
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
-    const subagentArgsByToolCallId = new Map<string, unknown>()
-    const resumableSubagents: ResumableAsyncSubagentRun[] = []
+    const subagentArgs = new Map<string, unknown>()
 
     for (const m of messages) {
       const role = String(m?.role ?? '')
@@ -1009,17 +1000,9 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (role === 'assistant') {
-        if (this.supportsSubagents && Array.isArray(m?.content)) {
-          for (const block of m.content) {
-            if (
-              block &&
-              typeof block === 'object' &&
-              (block as { type?: unknown }).type === 'toolCall' &&
-              isSubagentTool(String((block as { name?: unknown }).name ?? ''))
-            ) {
-              const id = String((block as { id?: unknown }).id ?? '')
-              if (id) subagentArgsByToolCallId.set(id, (block as { arguments?: unknown }).arguments)
-            }
+        for (const block of Array.isArray(m?.content) ? m.content : []) {
+          if (block?.type === 'toolCall' && isSubagentTool(String(block.name))) {
+            subagentArgs.set(String(block.id), block.arguments)
           }
         }
 
@@ -1097,21 +1080,8 @@ export class PiAcpAgent implements ACPAgent {
           }
         })
 
-        if (this.supportsSubagents && isSubagentTool(toolName)) {
-          const resumable = await replaySubagentToolResult({
-            parentSessionId: session.sessionId,
-            parentCwd: params.cwd,
-            toolCallId,
-            args: subagentArgsByToolCallId.get(toolCallId),
-            result: m,
-            publish: async (targetSessionId, update) => {
-              await this.conn.sessionUpdate({
-                sessionId: targetSessionId,
-                update: update as SessionUpdate
-              })
-            }
-          })
-          if (resumable) resumableSubagents.push(resumable)
+        if (isSubagentTool(toolName)) {
+          await session.replaySubagentCall(toolCallId, subagentArgs.get(toolCallId), m)
         }
       }
     }
@@ -1130,9 +1100,7 @@ export class PiAcpAgent implements ACPAgent {
     // Advertise slash commands after the response so the client knows the session exists.
     setTimeout(() => {
       void (async () => {
-        if (resumableSubagents.length > 0) {
-          session.resumeSubagents(resumableSubagents)
-        }
+        session.resumeSubagents()
 
         await session.publishContextUsage()
 
