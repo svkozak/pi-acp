@@ -1,4 +1,4 @@
-import type { ContentBlock, SessionUpdate, ToolCallContent } from '@agentclientprotocol/sdk'
+import type { ContentBlock, SessionUpdate, Stream, ToolCallContent } from '@agentclientprotocol/sdk'
 import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import {
@@ -36,6 +36,7 @@ export type ChildWorkStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
 export type SubagentChildSnapshot = {
   key: string
+  index?: number
   agent?: string
   sessionName?: string
   task?: string
@@ -56,6 +57,7 @@ export type ExtractedSubagentRun = {
 export type ResumableChildState = {
   childSessionId: string
   key: string
+  index?: number
   title?: string
   description?: string
   cwd?: string
@@ -71,11 +73,12 @@ export type ResumableAsyncSubagentRun = {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 250
-const MAX_TAIL_READ_BYTES = 4 * 1024 * 1024
-const MAX_REPLAY_READ_BYTES = 16 * 1024 * 1024
+const DEFAULT_BATCH_BYTES = 4 * 1024 * 1024
+const MAX_LINE_BYTES = 16 * 1024 * 1024
 const READ_CHUNK_BYTES = 64 * 1024
 const MAX_TITLE_CHARS = 80
 const MAX_CONSECUTIVE_STATUS_ERRORS = 20
+const PRESERVED_SUBAGENTS_META_KEY = '__piAcpSubagentsCapability'
 
 const ACTIVE_RUN_STATES = new Set(['queued', 'running'])
 
@@ -110,9 +113,76 @@ function summarizeTitle(text: string): string {
     .trimEnd()}…`
 }
 
+// @agentclientprotocol/sdk strips unknown fields from ClientCapabilities during
+// initialize validation, while preserving clientCapabilities._meta. Copy the
+// experimental `subagents` capability into `_meta` before SDK validation so
+// PiAcpAgent can detect it over stdio/AgentSideConnection.
+function preserveSubagentsCapabilityInMessage<T>(message: T): T {
+  const msg = asRecord(message)
+  if (!msg || msg.method !== 'initialize') return message
+
+  const params = asRecord(msg.params)
+  if (!params) return message
+
+  const caps = asRecord(params.clientCapabilities)
+  if (!caps) return message
+
+  const rawSubagents = asRecord(caps.subagents)
+  const existingMeta = asRecord(caps._meta)
+  if (caps._meta !== undefined && caps._meta !== null && existingMeta === null) {
+    return message
+  }
+
+  if (!rawSubagents) {
+    if (!existingMeta || !Object.hasOwn(existingMeta, PRESERVED_SUBAGENTS_META_KEY)) {
+      return message
+    }
+    const sanitizedMeta = { ...existingMeta }
+    delete sanitizedMeta[PRESERVED_SUBAGENTS_META_KEY]
+    return {
+      ...msg,
+      params: {
+        ...params,
+        clientCapabilities: {
+          ...caps,
+          _meta: sanitizedMeta
+        }
+      }
+    } as T
+  }
+
+  return {
+    ...msg,
+    params: {
+      ...params,
+      clientCapabilities: {
+        ...caps,
+        _meta: {
+          ...(existingMeta ?? {}),
+          [PRESERVED_SUBAGENTS_META_KEY]: rawSubagents
+        }
+      }
+    }
+  } as T
+}
+
+export function preserveSubagentsCapabilityStream(stream: Stream): Stream {
+  const readable = stream.readable.pipeThrough(
+    new TransformStream({
+      transform(message, controller) {
+        controller.enqueue(preserveSubagentsCapabilityInMessage(message))
+      }
+    })
+  )
+  return { readable, writable: stream.writable }
+}
+
 export function clientSupportsSubagents(capabilities: unknown): boolean {
   const record = asRecord(capabilities)
-  return record !== null && asRecord(record.subagents) !== null
+  if (!record) return false
+  if (asRecord(record.subagents) !== null) return true
+  const meta = asRecord(record._meta)
+  return meta !== null && asRecord(meta[PRESERVED_SUBAGENTS_META_KEY]) !== null
 }
 
 export function isSubagentTool(toolName: string): boolean {
@@ -181,6 +251,7 @@ function mergeChildSnapshot(
   if (!existing) return incoming
   return {
     key: existing.key,
+    index: incoming.index ?? existing.index,
     agent: incoming.agent ?? existing.agent,
     sessionName: incoming.sessionName ?? existing.sessionName,
     task: incoming.task ?? existing.task,
@@ -232,6 +303,7 @@ export function extractSubagentRun(toolCallId: string, result: unknown): Extract
     const progress = asRecord(item.progress)
     const key = upsert(preferredKey, {
       key: preferredKey,
+      index,
       agent: nonEmptyString(item.agent) ?? nonEmptyString(progress?.agent),
       sessionName: nonEmptyString(item.sessionName) ?? nonEmptyString(progress?.sessionName),
       task: nonEmptyString(item.task) ?? nonEmptyString(progress?.task),
@@ -253,6 +325,7 @@ export function extractSubagentRun(toolCallId: string, result: unknown): Extract
     const status = mapStatusString(item.status) ?? 'running'
     const key = upsert(preferredKey, {
       key: preferredKey,
+      index,
       agent: nonEmptyString(item.agent),
       sessionName: nonEmptyString(item.sessionName),
       task: nonEmptyString(item.task),
@@ -272,6 +345,7 @@ export function extractSubagentRun(toolCallId: string, result: unknown): Extract
     const status = mapStatusString(item.state) ?? 'running'
     upsert(preferredKey, {
       key: preferredKey,
+      index: finiteNumber(item.index),
       agent: nonEmptyString(item.agent),
       sessionName: nonEmptyString(item.sessionName),
       sessionFile: absolutePathString(item.sessionFile),
@@ -345,10 +419,12 @@ export function readAsyncSubagentStatus(asyncDir: string): AsyncSubagentStatusSn
   for (let i = 0; i < rawSteps.length; i += 1) {
     const step = asRecord(rawSteps[i])
     if (!step) continue
-    const preferredKey = nonEmptyString(step.childId) ?? nonEmptyString(step.workflowKey) ?? String(i)
+    const index = finiteNumber(step.index) ?? i
+    const preferredKey = nonEmptyString(step.childId) ?? nonEmptyString(step.workflowKey) ?? String(index)
     const stepStatus = mapStatusString(step.status) ?? fallbackStatus
     upsert(preferredKey, {
       key: preferredKey,
+      index,
       agent: nonEmptyString(step.agent),
       sessionName: nonEmptyString(step.sessionName),
       task: nonEmptyString(step.description) ?? nonEmptyString(step.label),
@@ -368,6 +444,7 @@ export function readAsyncSubagentStatus(asyncDir: string): AsyncSubagentStatusSn
     const childStatus = mapStatusString(child.state) ?? fallbackStatus
     upsert(preferredKey, {
       key: preferredKey,
+      index: finiteNumber(child.index),
       agent: nonEmptyString(child.agent),
       sessionName: nonEmptyString(child.sessionName),
       sessionFile: absolutePathString(child.sessionFile),
@@ -378,6 +455,7 @@ export function readAsyncSubagentStatus(asyncDir: string): AsyncSubagentStatusSn
   if (byKey.size === 0 && (topSessionFile || nonEmptyString(status.agent))) {
     upsert('0', {
       key: '0',
+      index: 0,
       agent: nonEmptyString(status.agent),
       sessionName: nonEmptyString(status.sessionName),
       task: nonEmptyString(status.task),
@@ -557,9 +635,18 @@ export type ChildSessionTailResult = {
   title?: string
 }
 
+export type ChildSessionTailBatchResult = ChildSessionTailResult & {
+  hasMore: boolean
+  fileSize: number
+}
+
 export class ChildSessionTailer {
   readonly path: string
+  private readonly maxLineBytes: number
   private byteOffset = 0
+  private pendingChunks: Buffer[] = []
+  private pendingBytes = 0
+  private discardingOversizedLine = false
   private readonly toolState: ToolTrackingState = {
     emittedToolCalls: new Set<string>(),
     bashToolCalls: new Set<string>()
@@ -567,49 +654,176 @@ export class ChildSessionTailer {
   private sessionCwd: string | undefined
   emittedTranscript = false
 
-  constructor(path: string) {
+  constructor(path: string, opts?: { maxLineBytes?: number }) {
     this.path = path
+    this.maxLineBytes = Math.max(1, opts?.maxLineBytes ?? MAX_LINE_BYTES)
   }
 
-  readUpdates(fallbackCwd: string, opts?: { final?: boolean; maxBytes?: number }): ChildSessionTailResult {
+  private resetLineBuffer(): void {
+    this.pendingChunks = []
+    this.pendingBytes = 0
+    this.discardingOversizedLine = false
+  }
+
+  private appendPending(slice: Buffer): void {
+    if (slice.length === 0 || this.discardingOversizedLine) return
+    if (this.pendingBytes + slice.length > this.maxLineBytes) {
+      this.pendingChunks = []
+      this.pendingBytes = 0
+      this.discardingOversizedLine = true
+      return
+    }
+    this.pendingChunks.push(Buffer.from(slice))
+    this.pendingBytes += slice.length
+  }
+
+  private parseLine(rawLine: string, fallbackCwd: string, acc: ChildSessionTailResult): void {
+    const line = rawLine.trim()
+    if (!line) return
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line) as unknown
+    } catch {
+      return
+    }
+
+    const entry = asRecord(parsed)
+    if (!entry) return
+    const entryType = nonEmptyString(entry.type)
+
+    if (entryType === 'session') {
+      const cwd = absolutePathString(entry.cwd)
+      if (cwd) {
+        this.sessionCwd = cwd
+        acc.cwd = cwd
+      }
+      return
+    }
+
+    if (entryType === 'session_info') {
+      const name = nonEmptyString(entry.name)
+      if (name) acc.title = name
+      return
+    }
+
+    if (entryType === 'message') {
+      const effectiveCwd = this.sessionCwd ?? fallbackCwd
+      const translated = translatePiMessageToUpdates(entry.message, effectiveCwd, this.toolState)
+      if (translated.length > 0) {
+        this.emittedTranscript = true
+        acc.updates.push(...translated)
+      }
+    }
+  }
+
+  private completeLine(segment: Buffer, fallbackCwd: string, acc: ChildSessionTailResult): void {
+    if (this.discardingOversizedLine) {
+      this.resetLineBuffer()
+      return
+    }
+    if (this.pendingBytes + segment.length > this.maxLineBytes) {
+      this.resetLineBuffer()
+      return
+    }
+
+    let lineBuf: Buffer
+    if (this.pendingChunks.length === 0) {
+      lineBuf = segment
+    } else {
+      if (segment.length > 0) this.pendingChunks.push(segment)
+      lineBuf = Buffer.concat(this.pendingChunks)
+      this.pendingChunks = []
+      this.pendingBytes = 0
+    }
+
+    if (lineBuf.length === 0) return
+    this.parseLine(lineBuf.toString('utf8'), fallbackCwd, acc)
+  }
+
+  private flushPending(fallbackCwd: string, acc: ChildSessionTailResult): void {
+    if (this.discardingOversizedLine) {
+      this.resetLineBuffer()
+      return
+    }
+    if (this.pendingChunks.length === 0) return
+    const lineBuf = this.pendingChunks.length === 1 ? this.pendingChunks[0] : Buffer.concat(this.pendingChunks)
+    this.pendingChunks = []
+    this.pendingBytes = 0
+    this.parseLine(lineBuf.toString('utf8'), fallbackCwd, acc)
+  }
+
+  readBatch(
+    fallbackCwd: string,
+    opts?: { final?: boolean; maxBytes?: number; stopAtOffset?: number }
+  ): ChildSessionTailBatchResult {
     const final = opts?.final ?? false
-    const maxBytes = opts?.maxBytes ?? (final ? MAX_REPLAY_READ_BYTES : MAX_TAIL_READ_BYTES)
+    const maxBytes = Math.max(1, opts?.maxBytes ?? DEFAULT_BATCH_BYTES)
+    const acc: ChildSessionTailResult = { updates: [] }
 
     let fd: number
     try {
       fd = openSync(this.path, 'r')
     } catch {
-      return { updates: [] }
+      return { updates: [], hasMore: false, fileSize: 0 }
     }
 
-    let rawChunk: Buffer
+    let fileSize = 0
     try {
-      const size = fstatSync(fd).size
-      if (size < this.byteOffset) {
+      fileSize = fstatSync(fd).size
+      let truncated = false
+      if (fileSize < this.byteOffset) {
         this.byteOffset = 0
-      }
-      if (size === this.byteOffset) {
-        return { updates: [] }
+        this.resetLineBuffer()
+        truncated = true
       }
 
-      const toRead = Math.min(size - this.byteOffset, maxBytes)
-      const chunks: Buffer[] = []
-      let remaining = toRead
+      const targetEnd =
+        !truncated && typeof opts?.stopAtOffset === 'number' ? Math.min(fileSize, opts.stopAtOffset) : fileSize
+
+      let remaining = Math.min(Math.max(0, targetEnd - this.byteOffset), maxBytes)
       let pos = this.byteOffset
+      let hitEof = false
 
       while (remaining > 0) {
         const len = Math.min(remaining, READ_CHUNK_BYTES)
         const buf = Buffer.allocUnsafe(len)
         const bytesRead = readSync(fd, buf, 0, len, pos)
-        if (bytesRead <= 0) break
-        chunks.push(bytesRead === len ? buf : buf.subarray(0, bytesRead))
+        if (bytesRead <= 0) {
+          hitEof = true
+          break
+        }
+        const chunk = bytesRead === len ? buf : buf.subarray(0, bytesRead)
         pos += bytesRead
         remaining -= bytesRead
+
+        let start = 0
+        while (start < chunk.length) {
+          const nl = chunk.indexOf(0x0a, start)
+          if (nl === -1) {
+            this.appendPending(chunk.subarray(start))
+            break
+          }
+          this.completeLine(chunk.subarray(start, nl), fallbackCwd, acc)
+          start = nl + 1
+        }
       }
 
-      rawChunk = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+      this.byteOffset = pos
+      const reachedTarget = hitEof || this.byteOffset >= targetEnd
+      if (final && reachedTarget) {
+        this.flushPending(fallbackCwd, acc)
+      }
+
+      return {
+        updates: acc.updates,
+        cwd: acc.cwd,
+        title: acc.title,
+        hasMore: !reachedTarget,
+        fileSize
+      }
     } catch {
-      return { updates: [] }
+      return { updates: acc.updates, cwd: acc.cwd, title: acc.title, hasMore: false, fileSize }
     } finally {
       try {
         closeSync(fd)
@@ -617,66 +831,26 @@ export class ChildSessionTailer {
         // ignore close failures
       }
     }
+  }
 
-    if (rawChunk.length === 0) return { updates: [] }
-
-    // Advance only through the last newline byte while live so multi-byte UTF-8
-    // sequences and partially written JSON lines are never split.
-    let consumeEnd = rawChunk.length
+  readUpdates(fallbackCwd: string, opts?: { final?: boolean; maxBytes?: number }): ChildSessionTailResult {
+    const final = opts?.final ?? false
     if (!final) {
-      const lastNewline = rawChunk.lastIndexOf(0x0a)
-      if (lastNewline === -1) return { updates: [] }
-      consumeEnd = lastNewline + 1
+      const batch = this.readBatch(fallbackCwd, { final: false, maxBytes: opts?.maxBytes })
+      return { updates: batch.updates, cwd: batch.cwd, title: batch.title }
     }
-
-    this.byteOffset += consumeEnd
-    const text = rawChunk.subarray(0, consumeEnd).toString('utf8')
 
     const updates: SessionUpdate[] = []
-    let discoveredCwd: string | undefined
-    let discoveredTitle: string | undefined
-
-    for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim()
-      if (!line) continue
-
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(line) as unknown
-      } catch {
-        continue
-      }
-
-      const entry = asRecord(parsed)
-      if (!entry) continue
-      const entryType = nonEmptyString(entry.type)
-
-      if (entryType === 'session') {
-        const cwd = absolutePathString(entry.cwd)
-        if (cwd) {
-          this.sessionCwd = cwd
-          discoveredCwd = cwd
-        }
-        continue
-      }
-
-      if (entryType === 'session_info') {
-        const name = nonEmptyString(entry.name)
-        if (name) discoveredTitle = name
-        continue
-      }
-
-      if (entryType === 'message') {
-        const effectiveCwd = this.sessionCwd ?? fallbackCwd
-        const translated = translatePiMessageToUpdates(entry.message, effectiveCwd, this.toolState)
-        if (translated.length > 0) {
-          this.emittedTranscript = true
-          updates.push(...translated)
-        }
-      }
+    let cwd: string | undefined
+    let title: string | undefined
+    while (true) {
+      const batch = this.readBatch(fallbackCwd, { final: true, maxBytes: opts?.maxBytes })
+      if (batch.cwd) cwd = batch.cwd
+      if (batch.title) title = batch.title
+      if (batch.updates.length > 0) updates.push(...batch.updates)
+      if (!batch.hasMore) break
     }
-
-    return { updates, cwd: discoveredCwd, title: discoveredTitle }
+    return { updates, cwd, title }
   }
 }
 
@@ -698,12 +872,14 @@ type TrackedSubagent = {
 type ActiveToolCallState = {
   allowLaunch: boolean
   childSessionIds: Set<string>
+  indexToChildId: Map<number, string>
 }
 
 type AsyncWatcherState = {
   toolCallId: string
   asyncDir: string
   childSessionIds: Set<string>
+  indexToChildId: Map<number, string>
   consecutiveErrors: number
 }
 
@@ -745,7 +921,8 @@ export class SubagentTracker {
     this.parentCancelled = false
     this.activeToolCalls.set(toolCallId, {
       allowLaunch: isSubagentLaunchArgs(args),
-      childSessionIds: new Set<string>()
+      childSessionIds: new Set<string>(),
+      indexToChildId: new Map<number, string>()
     })
   }
 
@@ -758,7 +935,7 @@ export class SubagentTracker {
     if (!run) return
 
     for (const snapshot of run.children) {
-      const child = this.upsertChild(toolCallId, snapshot, active.childSessionIds)
+      const child = this.upsertChild(toolCallId, snapshot, active.childSessionIds, active.indexToChildId)
       this.syncChild(child, snapshot, { final: snapshot.status !== 'running' })
     }
 
@@ -772,16 +949,13 @@ export class SubagentTracker {
     if (!active || !active.allowLaunch) return
 
     const run = extractSubagentRun(toolCallId, result)
-
-    if (!isError && run?.asyncDir) {
-      this.watchAsyncRun(toolCallId, run.asyncDir, active.childSessionIds)
-    }
+    const watchingAsync = !isError && Boolean(run?.asyncDir)
 
     const seenInFinal = new Set<string>()
     if (run) {
       for (const snapshot of run.children) {
         const finalStatus: ChildWorkStatus =
-          snapshot.status === 'running' && !run.asyncDir
+          snapshot.status === 'running' && !watchingAsync
             ? this.parentCancelled
               ? 'cancelled'
               : isError
@@ -789,13 +963,15 @@ export class SubagentTracker {
                 : 'completed'
             : snapshot.status
         const adjusted = finalStatus === snapshot.status ? snapshot : { ...snapshot, status: finalStatus }
-        const child = this.upsertChild(toolCallId, adjusted, active.childSessionIds)
+        const child = this.upsertChild(toolCallId, adjusted, active.childSessionIds, active.indexToChildId)
         seenInFinal.add(child.childSessionId)
         this.syncChild(child, adjusted, { final: adjusted.status !== 'running' })
       }
     }
 
-    if (!run?.asyncDir) {
+    if (watchingAsync && run?.asyncDir) {
+      this.watchAsyncRun(toolCallId, run.asyncDir, active.childSessionIds, active.indexToChildId)
+    } else {
       for (const childId of active.childSessionIds) {
         if (seenInFinal.has(childId)) continue
         const child = this.children.get(childId)
@@ -818,8 +994,10 @@ export class SubagentTracker {
 
     for (const run of runs) {
       const childIds = new Set<string>()
+      const indexToChildId = new Map<number, string>()
       for (const restored of run.children) {
         childIds.add(restored.childSessionId)
+        if (restored.index !== undefined) indexToChildId.set(restored.index, restored.childSessionId)
         const child: TrackedSubagent = {
           childSessionId: restored.childSessionId,
           key: restored.key,
@@ -838,7 +1016,7 @@ export class SubagentTracker {
           this.publishState(child, { state: 'running' })
         }
       }
-      this.watchAsyncRun(run.toolCallId, run.asyncDir, childIds)
+      this.watchAsyncRun(run.toolCallId, run.asyncDir, childIds, indexToChildId)
     }
 
     this.syncPollTimer()
@@ -863,24 +1041,35 @@ export class SubagentTracker {
     return false
   }
 
-  private watchAsyncRun(toolCallId: string, asyncDir: string, childSessionIds: Set<string>): void {
+  private watchAsyncRun(
+    toolCallId: string,
+    asyncDir: string,
+    childSessionIds: Set<string>,
+    indexToChildId: Map<number, string>
+  ): void {
     if (this.asyncWatchers.has(asyncDir)) return
     const watcher: AsyncWatcherState = {
       toolCallId,
       asyncDir,
       childSessionIds: new Set(childSessionIds),
+      indexToChildId: new Map(indexToChildId),
       consecutiveErrors: 0
     }
     this.asyncWatchers.set(asyncDir, watcher)
     this.pollAsyncWatcher(watcher)
   }
 
-  private upsertChild(toolCallId: string, snapshot: SubagentChildSnapshot, groupIds: Set<string>): TrackedSubagent {
+  private upsertChild(
+    toolCallId: string,
+    snapshot: SubagentChildSnapshot,
+    groupIds: Set<string>,
+    indexToChildId: Map<number, string>
+  ): TrackedSubagent {
     const preferredId = makeChildSessionId(toolCallId, snapshot.key)
     let existing = this.children.get(preferredId)
 
-    // Correlate by sessionFile within the same launch if a child's key changed
-    // between an early numeric progress index and a named workflow childId.
+    // Correlate by sessionFile or launch-local index when a child's key changes
+    // between an early numeric progress index and a named workflow key/childId.
     if (!existing && snapshot.sessionFile) {
       for (const id of groupIds) {
         const candidate = this.children.get(id)
@@ -891,8 +1080,16 @@ export class SubagentTracker {
       }
     }
 
+    if (!existing && snapshot.index !== undefined) {
+      const aliasedId = indexToChildId.get(snapshot.index)
+      if (aliasedId) {
+        existing = this.children.get(aliasedId)
+      }
+    }
+
     if (existing) {
       groupIds.add(existing.childSessionId)
+      if (snapshot.index !== undefined) indexToChildId.set(snapshot.index, existing.childSessionId)
       return existing
     }
 
@@ -907,6 +1104,7 @@ export class SubagentTracker {
     }
     this.children.set(preferredId, child)
     groupIds.add(preferredId)
+    if (snapshot.index !== undefined) indexToChildId.set(snapshot.index, preferredId)
     return child
   }
 
@@ -981,30 +1179,35 @@ export class SubagentTracker {
 
   private drainChildTailer(child: TrackedSubagent, final: boolean): void {
     if (!child.tailer) return
-    const result = child.tailer.readUpdates(child.cwd ?? this.parentCwd, { final })
 
-    const patch: SubagentSessionUpdate = {
-      sessionUpdate: 'subagent_update',
-      sessionId: child.childSessionId
-    }
-    let hasPatch = false
+    while (true) {
+      const result = child.tailer.readBatch(child.cwd ?? this.parentCwd, { final })
 
-    if (result.title && result.title !== child.title) {
-      child.title = result.title
-      patch.title = result.title
-      hasPatch = true
-    }
-    if (result.cwd && result.cwd !== this.parentCwd && result.cwd !== child.cwd) {
-      child.cwd = result.cwd
-      patch.cwd = result.cwd
-      hasPatch = true
-    }
-    if (hasPatch) {
-      this.publish(this.parentSessionId, patch)
-    }
+      const patch: SubagentSessionUpdate = {
+        sessionUpdate: 'subagent_update',
+        sessionId: child.childSessionId
+      }
+      let hasPatch = false
 
-    for (const update of result.updates) {
-      this.publish(child.childSessionId, update)
+      if (result.title && result.title !== child.title) {
+        child.title = result.title
+        patch.title = result.title
+        hasPatch = true
+      }
+      if (result.cwd && result.cwd !== this.parentCwd && result.cwd !== child.cwd) {
+        child.cwd = result.cwd
+        patch.cwd = result.cwd
+        hasPatch = true
+      }
+      if (hasPatch) {
+        this.publish(this.parentSessionId, patch)
+      }
+
+      for (const update of result.updates) {
+        this.publish(child.childSessionId, update)
+      }
+
+      if (!final || !result.hasMore) break
     }
   }
 
@@ -1085,7 +1288,7 @@ export class SubagentTracker {
               : 'completed'
           : snapshot.status
       const adjusted = effectiveStatus === snapshot.status ? snapshot : { ...snapshot, status: effectiveStatus }
-      const child = this.upsertChild(watcher.toolCallId, adjusted, watcher.childSessionIds)
+      const child = this.upsertChild(watcher.toolCallId, adjusted, watcher.childSessionIds, watcher.indexToChildId)
       seen.add(child.childSessionId)
       this.syncChild(child, adjusted, { final: adjusted.status !== 'running' })
     }
@@ -1140,29 +1343,32 @@ export async function replaySubagentToolResult(opts: {
   args?: unknown
   result: unknown
   publish: (sessionId: string, update: SubagentNotificationUpdate) => Promise<void>
+  batchBytes?: number
 }): Promise<ResumableAsyncSubagentRun | null> {
   if (!isSubagentLaunchArgs(opts.args)) return null
 
   const run = extractSubagentRun(opts.toolCallId, opts.result)
   if (!run) return null
 
-  const asyncStatus = run.asyncDir ? readAsyncSubagentStatus(run.asyncDir) : null
+  const isError = Boolean(asRecord(opts.result)?.isError)
+  const asyncStatus = !isError && run.asyncDir ? readAsyncSubagentStatus(run.asyncDir) : null
+  const isActiveAsync = Boolean(run.asyncDir && asyncStatus?.active)
   const children = asyncStatus && asyncStatus.children.length > 0 ? asyncStatus.children : run.children
   const resumableChildren: ResumableChildState[] = []
 
   for (const snapshot of children) {
     const childSessionId = makeChildSessionId(opts.toolCallId, snapshot.key)
     const labels = formatChildLabels(snapshot)
+    const final = !(isActiveAsync && snapshot.status === 'running')
     const tailer = snapshot.sessionFile ? new ChildSessionTailer(snapshot.sessionFile) : undefined
-    const tailResult = tailer
-      ? tailer.readUpdates(snapshot.cwd ?? opts.parentCwd, {
-          final: !(asyncStatus?.active && snapshot.status === 'running')
-        })
-      : { updates: [] }
 
-    const title = tailResult.title ?? labels.title
-    const cwd = tailResult.cwd ?? snapshot.cwd
-    const reportedCwd = cwd && cwd !== opts.parentCwd ? cwd : undefined
+    const firstBatch = tailer
+      ? tailer.readBatch(snapshot.cwd ?? opts.parentCwd, { final, maxBytes: opts.batchBytes })
+      : null
+
+    let title = firstBatch?.title ?? labels.title
+    let cwd = firstBatch?.cwd ?? snapshot.cwd
+    let reportedCwd = cwd && cwd !== opts.parentCwd ? cwd : undefined
 
     await opts.publish(opts.parentSessionId, {
       sessionUpdate: 'subagent_update',
@@ -1172,39 +1378,81 @@ export async function replaySubagentToolResult(opts: {
       ...(reportedCwd ? { cwd: reportedCwd } : {})
     })
 
-    if (tailResult.updates.length > 0) {
-      for (const update of tailResult.updates) {
+    if (tailer && firstBatch) {
+      for (const update of firstBatch.updates) {
         await opts.publish(childSessionId, update)
       }
-    } else if (snapshot.messages && snapshot.messages.length > 0) {
-      const toolState: ToolTrackingState = {
-        emittedToolCalls: new Set<string>(),
-        bashToolCalls: new Set<string>()
-      }
-      for (const message of snapshot.messages) {
-        for (const update of translatePiMessageToUpdates(message, cwd ?? opts.parentCwd, toolState)) {
+
+      const stopAtOffset = final ? undefined : firstBatch.fileSize
+      let hasMore = firstBatch.hasMore
+      while (hasMore) {
+        const batch = tailer.readBatch(cwd ?? opts.parentCwd, {
+          final,
+          maxBytes: opts.batchBytes,
+          stopAtOffset
+        })
+
+        const patch: SubagentSessionUpdate = {
+          sessionUpdate: 'subagent_update',
+          sessionId: childSessionId
+        }
+        let hasPatch = false
+
+        if (batch.title && batch.title !== title) {
+          title = batch.title
+          patch.title = batch.title
+          hasPatch = true
+        }
+        if (batch.cwd && batch.cwd !== opts.parentCwd && batch.cwd !== reportedCwd) {
+          cwd = batch.cwd
+          reportedCwd = batch.cwd
+          patch.cwd = batch.cwd
+          hasPatch = true
+        }
+        if (hasPatch) {
+          await opts.publish(opts.parentSessionId, patch)
+        }
+
+        for (const update of batch.updates) {
           await opts.publish(childSessionId, update)
         }
+
+        hasMore = batch.hasMore
       }
-    } else if (!asyncStatus?.active || snapshot.status !== 'running') {
-      if (snapshot.task) {
-        await opts.publish(childSessionId, {
-          sessionUpdate: 'user_message_chunk',
-          content: { type: 'text', text: snapshot.task } satisfies ContentBlock
-        })
-      }
-      const output = snapshot.finalOutput ?? snapshot.error
-      if (output) {
-        await opts.publish(childSessionId, {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: output } satisfies ContentBlock
-        })
+    }
+
+    if (!(tailer?.emittedTranscript ?? false)) {
+      if (snapshot.messages && snapshot.messages.length > 0) {
+        const toolState: ToolTrackingState = {
+          emittedToolCalls: new Set<string>(),
+          bashToolCalls: new Set<string>()
+        }
+        for (const message of snapshot.messages) {
+          for (const update of translatePiMessageToUpdates(message, cwd ?? opts.parentCwd, toolState)) {
+            await opts.publish(childSessionId, update)
+          }
+        }
+      } else if (final) {
+        if (snapshot.task) {
+          await opts.publish(childSessionId, {
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: snapshot.task } satisfies ContentBlock
+          })
+        }
+        const output = snapshot.finalOutput ?? snapshot.error
+        if (output) {
+          await opts.publish(childSessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: output } satisfies ContentBlock
+          })
+        }
       }
     }
 
     resumableChildren.push({
       childSessionId,
       key: snapshot.key,
+      index: snapshot.index,
       title,
       description: labels.description,
       cwd: reportedCwd,
@@ -1214,7 +1462,7 @@ export async function replaySubagentToolResult(opts: {
     })
   }
 
-  if (run.asyncDir && asyncStatus?.active) {
+  if (isActiveAsync && run.asyncDir) {
     return {
       toolCallId: opts.toolCallId,
       asyncDir: run.asyncDir,

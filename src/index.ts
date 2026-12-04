@@ -1,5 +1,6 @@
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
 import { PiAcpAgent } from './acp/agent.js'
+import { preserveSubagentsCapabilityStream } from './acp/subagents.js'
 import { getPiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
 // Terminal Auth entrypoint. The ACP client launches the agent with `--terminal-login`.
 if (process.argv.includes('--terminal-login')) {
@@ -47,7 +48,7 @@ const output = new ReadableStream<Uint8Array>({
   }
 })
 
-const stream = ndJsonStream(input, output)
+const stream = preserveSubagentsCapabilityStream(ndJsonStream(input, output))
 
 const agent = new AgentSideConnection(conn => new PiAcpAgent(conn), stream)
 

@@ -4,8 +4,10 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { PiAcpSession } from '../../src/acp/session.js'
+import { preserveSubagentsCapabilityStream } from '../../src/acp/subagents.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
@@ -746,5 +748,305 @@ test('PiAcpAgent: loadSession replays completed and active async subagents only 
   } finally {
     PiRpcProcess.spawn = originalSpawn
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('AgentSideConnection: preserveSubagentsCapabilityStream preserves clientCapabilities.subagents and rejects spoofed _meta', async () => {
+  const originalSpawn = PiRpcProcess.spawn
+
+  const runHandshake = async (clientCapabilities: Record<string, unknown>) => {
+    const encoder = new TextEncoder()
+    const decoder = new TextDecoder()
+    let incomingController!: ReadableStreamDefaultController<Uint8Array>
+    const incoming = new ReadableStream<Uint8Array>({
+      start(controller) {
+        incomingController = controller
+      }
+    })
+
+    let outBuffer = ''
+    const outgoingMessages: Array<Record<string, unknown>> = []
+    const outgoing = new WritableStream<Uint8Array>({
+      write(chunk) {
+        outBuffer += decoder.decode(chunk, { stream: true })
+        const lines = outBuffer.split('\n')
+        outBuffer = lines.pop() ?? ''
+        for (const line of lines) {
+          if (!line.trim()) continue
+          outgoingMessages.push(JSON.parse(line) as Record<string, unknown>)
+        }
+      }
+    })
+
+    let createdAgent: PiAcpAgent | undefined
+    const stream = preserveSubagentsCapabilityStream(ndJsonStream(outgoing, incoming))
+    new AgentSideConnection(conn => {
+      createdAgent = new PiAcpAgent(conn)
+      ;(createdAgent as unknown as { store: unknown }).store = {
+        get: () => ({
+          sessionId: 's-wire',
+          cwd: '/tmp/project',
+          sessionFile: '/tmp/parent.jsonl',
+          updatedAt: new Date().toISOString()
+        }),
+        upsert: () => {}
+      }
+      return createdAgent
+    }, stream)
+
+    const send = (payload: Record<string, unknown>) => {
+      incomingController.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`))
+    }
+
+    try {
+      send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: 1,
+          clientCapabilities
+        }
+      })
+
+      await waitFor(() => outgoingMessages.some(m => m.id === 1))
+      const initResp = outgoingMessages.find(m => m.id === 1)
+
+      send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/load',
+        params: {
+          sessionId: 's-wire',
+          cwd: '/tmp/project',
+          mcpServers: []
+        }
+      })
+
+      await waitFor(() => outgoingMessages.some(m => m.id === 2))
+      return { initResp, outgoingMessages }
+    } finally {
+      try {
+        incomingController.close()
+      } catch {
+        // ignore
+      }
+      createdAgent?.dispose()
+    }
+  }
+
+  try {
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = async () => ({
+      onEvent: () => () => {},
+      dispose: () => {},
+      getMessages: async () => ({
+        messages: [
+          {
+            role: 'assistant',
+            content: [
+              { type: 'toolCall', id: 'tc-wire', name: 'subagent', arguments: { agent: 'scout', task: 'Ping' } }
+            ]
+          },
+          {
+            role: 'toolResult',
+            toolCallId: 'tc-wire',
+            toolName: 'subagent',
+            isError: false,
+            content: [{ type: 'text', text: 'Pong' }],
+            details: {
+              mode: 'single',
+              results: [{ index: 0, agent: 'scout', task: 'Ping', finalOutput: 'Pong', exitCode: 0 }]
+            }
+          }
+        ]
+      }),
+      getAvailableThinkingLevels: async () => ['medium'],
+      getAvailableModels: async () => ({ models: [] }),
+      getState: async () => ({ thinkingLevel: 'medium' }),
+      getCommands: async () => ({ commands: [] })
+    })
+
+    // 1) Real subagents capability survives SDK validation alongside existing _meta keys.
+    const enabled = await runHandshake({ subagents: {}, _meta: { 'terminal-auth': true } })
+    const authMethods = (enabled.initResp?.result as { authMethods?: Array<{ _meta?: Record<string, unknown> }> })
+      ?.authMethods
+    assert.ok(authMethods?.some(m => Boolean(m._meta?.['terminal-auth'])))
+    assert.ok(
+      enabled.outgoingMessages.some(
+        m =>
+          m.method === 'session/update' &&
+          (m.params as { update?: { sessionUpdate?: string; sessionId?: string } })?.update?.sessionUpdate ===
+            'subagent_update' &&
+          (m.params as { update?: { sessionId?: string } })?.update?.sessionId === 'subagent:tc-wire:0'
+      )
+    )
+
+    // 2) Spoofed internal _meta key without clientCapabilities.subagents must not enable subagents.
+    const spoofed = await runHandshake({ _meta: { __piAcpSubagentsCapability: {} } })
+    assert.equal(
+      spoofed.outgoingMessages.some(
+        m =>
+          m.method === 'session/update' &&
+          (m.params as { update?: { sessionUpdate?: string } })?.update?.sessionUpdate === 'subagent_update'
+      ),
+      false
+    )
+  } finally {
+    PiRpcProcess.spawn = originalSpawn
+  }
+})
+
+test('PiAcpSession: failed async launch transitions running children to error idle and does not keep watching asyncDir', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-async-err-'))
+  const proc = new FakePiRpcProcess()
+  const conn = new FakeAgentSideConnection()
+  const session = new PiAcpSession({
+    sessionId: 'parent-async-err',
+    cwd: '/tmp/project',
+    mcpServers: [],
+    proc: proc as unknown as PiRpcProcess,
+    conn: asAgentConn(conn),
+    supportsSubagents: true,
+    subagentPollIntervalMs: 20
+  })
+
+  try {
+    writeFileSync(
+      join(dir, 'status.json'),
+      JSON.stringify({
+        state: 'running',
+        steps: [{ childId: 'bg-err', agent: 'worker', description: 'Background job', status: 'running' }]
+      })
+    )
+
+    const turn = session.prompt('start failing async job')
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-async-err',
+      toolName: 'subagent',
+      args: { agent: 'worker', task: 'Background job', async: true }
+    })
+    proc.emit({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-async-err',
+      toolName: 'subagent',
+      partialResult: {
+        content: [{ type: 'text', text: 'launching...' }],
+        details: {
+          mode: 'single',
+          progress: [{ index: 0, agent: 'worker', task: 'Background job', status: 'running' }]
+        }
+      }
+    })
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-async-err',
+      toolName: 'subagent',
+      isError: true,
+      result: {
+        content: [{ type: 'text', text: 'Failed to launch async worker' }],
+        details: {
+          mode: 'single',
+          asyncDir: dir,
+          results: []
+        }
+      }
+    })
+    proc.emit({ type: 'agent_settled' })
+    await turn
+
+    const subagentUpdates = conn.updates
+      .filter(
+        u =>
+          u.sessionId === 'parent-async-err' &&
+          (u.update as { sessionUpdate?: string }).sessionUpdate === 'subagent_update'
+      )
+      .map(u => u.update as unknown as { sessionId: string; state?: { state: string; stopReason?: string } })
+
+    const finalUpdate = subagentUpdates.at(-1)
+    assert.equal(finalUpdate?.sessionId, 'subagent:tc-async-err:0')
+    assert.deepEqual(finalUpdate?.state, { state: 'idle', stopReason: 'error' })
+
+    // Give enough time for at least two poll intervals and ensure no async watcher polled status.json.
+    const countAfterEnd = conn.updates.length
+    await new Promise(resolve => setTimeout(resolve, 60))
+    assert.equal(conn.updates.length, countAfterEnd)
+  } finally {
+    session.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PiAcpSession: correlates progress index with final workflowKey without creating duplicate child sessions', async () => {
+  const proc = new FakePiRpcProcess()
+  const conn = new FakeAgentSideConnection()
+  const session = new PiAcpSession({
+    sessionId: 'parent-alias',
+    cwd: '/tmp/project',
+    mcpServers: [],
+    proc: proc as unknown as PiRpcProcess,
+    conn: asAgentConn(conn),
+    supportsSubagents: true
+  })
+
+  try {
+    const turn = session.prompt('run keyed step')
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-alias',
+      toolName: 'subagent',
+      args: { agent: 'scout', task: 'Step A' }
+    })
+    proc.emit({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-alias',
+      toolName: 'subagent',
+      partialResult: {
+        content: [{ type: 'text', text: 'working...' }],
+        details: {
+          mode: 'parallel',
+          progress: [{ index: 0, agent: 'scout', task: 'Step A', status: 'running' }]
+        }
+      }
+    })
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-alias',
+      toolName: 'subagent',
+      isError: false,
+      result: {
+        content: [{ type: 'text', text: 'Result A' }],
+        details: {
+          mode: 'parallel',
+          results: [
+            { index: 0, workflowKey: 'step-a', agent: 'scout', task: 'Step A', finalOutput: 'Result A', exitCode: 0 }
+          ]
+        }
+      }
+    })
+    proc.emit({ type: 'agent_settled' })
+    await turn
+
+    const subagentUpdates = conn.updates
+      .filter(
+        u =>
+          u.sessionId === 'parent-alias' && (u.update as { sessionUpdate?: string }).sessionUpdate === 'subagent_update'
+      )
+      .map(u => u.update as unknown as { sessionId: string; state?: { state: string; stopReason?: string } })
+
+    const announcedIds = new Set(subagentUpdates.map(u => u.sessionId))
+    assert.deepEqual([...announcedIds], ['subagent:tc-alias:0'])
+    assert.deepEqual(subagentUpdates.at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
+    assert.ok(
+      conn.updates.some(
+        u =>
+          u.sessionId === 'subagent:tc-alias:0' &&
+          (u.update as { sessionUpdate?: string; content?: { text?: string } }).sessionUpdate ===
+            'agent_message_chunk' &&
+          (u.update as { content?: { text?: string } }).content?.text === 'Result A'
+      )
+    )
+  } finally {
+    session.dispose()
   }
 })

@@ -10,6 +10,7 @@ import {
   extractSubagentRun,
   isSubagentLaunchArgs,
   readAsyncSubagentStatus,
+  replaySubagentToolResult,
   translatePiMessageToUpdates
 } from '../../src/acp/subagents.js'
 
@@ -278,4 +279,165 @@ test('translatePiMessageToUpdates maps bash tool calls and results with terminal
     terminal_output: { terminal_id: 'bash-1', data: 'hi\n' },
     terminal_exit: { terminal_id: 'bash-1', exit_code: 0, signal: null }
   })
+})
+
+test('ChildSessionTailer drains multi-batch transcripts through EOF without splitting JSONL or UTF-8 records', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-tailer-batches-'))
+  const filePath = join(dir, 'child.jsonl')
+
+  try {
+    const lines = [
+      JSON.stringify({ type: 'session', cwd: '/tmp/child-cwd' }),
+      JSON.stringify({ type: 'message', message: { role: 'user', content: 'First café 🚀 payload' } }),
+      JSON.stringify({
+        type: 'message',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Second naïve ✨ response' }] }
+      }),
+      JSON.stringify({ type: 'session_info', name: 'Final Title' }),
+      JSON.stringify({
+        type: 'message',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Third trailing record without newline' }] }
+      })
+    ]
+    writeFileSync(filePath, lines.join('\n'))
+
+    const tailer = new ChildSessionTailer(filePath)
+    const drained = tailer.readUpdates('/tmp/parent-cwd', { final: true, maxBytes: 40 })
+
+    assert.equal(drained.cwd, '/tmp/child-cwd')
+    assert.equal(drained.title, 'Final Title')
+    assert.deepEqual(drained.updates, [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First café 🚀 payload' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second naïve ✨ response' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Third trailing record without newline' } }
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('ChildSessionTailer advances past single records larger than the live batch budget and skips lines exceeding maxLineBytes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-tailer-large-line-'))
+  const filePath = join(dir, 'child.jsonl')
+
+  try {
+    const largeText = 'x'.repeat(240)
+    const largeLine = JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', content: [{ type: 'text', text: largeText }] }
+    })
+    const followUpLine = JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'after large' }] }
+    })
+    writeFileSync(filePath, `${largeLine}\n${followUpLine}\n`)
+
+    const tailer = new ChildSessionTailer(filePath)
+    const poll1 = tailer.readBatch('/tmp/parent-cwd', { final: false, maxBytes: 120 })
+    assert.deepEqual(poll1.updates, [])
+    assert.equal(poll1.hasMore, true)
+
+    const poll2 = tailer.readBatch('/tmp/parent-cwd', { final: false, maxBytes: 120 })
+    assert.deepEqual(poll2.updates, [])
+    assert.equal(poll2.hasMore, true)
+
+    const poll3 = tailer.readBatch('/tmp/parent-cwd', { final: false, maxBytes: 120 })
+    assert.deepEqual(poll3.updates, [
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: largeText } }
+    ])
+
+    const poll4 = tailer.readBatch('/tmp/parent-cwd', { final: false, maxBytes: 120 })
+    assert.deepEqual(poll4.updates, [
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'after large' } }
+    ])
+    assert.equal(poll4.hasMore, false)
+
+    // Lines exceeding maxLineBytes are discarded without stalling subsequent records.
+    const cappedFile = join(dir, 'capped.jsonl')
+    const oversizedLine = JSON.stringify({
+      type: 'message',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'y'.repeat(200) }] }
+    })
+    writeFileSync(cappedFile, `${oversizedLine}\n${followUpLine}\n`)
+
+    const cappedTailer = new ChildSessionTailer(cappedFile, { maxLineBytes: 100 })
+    const drained = cappedTailer.readUpdates('/tmp/parent-cwd', { final: true, maxBytes: 40 })
+    assert.deepEqual(drained.updates, [
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'after large' } }
+    ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('replaySubagentToolResult drains multi-batch transcripts and ignores active asyncDir on error results', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-replay-'))
+  const childFile = join(dir, 'child.jsonl')
+  const asyncDir = join(dir, 'async-err')
+
+  try {
+    writeFileSync(
+      childFile,
+      [
+        JSON.stringify({ type: 'session', cwd: '/tmp/child-work' }),
+        JSON.stringify({ type: 'message', message: { role: 'user', content: 'Check step 1' } }),
+        JSON.stringify({ type: 'session_info', name: 'Late Title' }),
+        JSON.stringify({
+          type: 'message',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Completed step 1' }] }
+        })
+      ].join('\n') + '\n'
+    )
+
+    const published: Array<{ sessionId: string; update: Record<string, unknown> }> = []
+    await replaySubagentToolResult({
+      parentSessionId: 'parent-1',
+      parentCwd: '/tmp/parent',
+      toolCallId: 'tc-batch',
+      args: { agent: 'scout', task: 'Check step 1' },
+      result: {
+        isError: false,
+        details: {
+          mode: 'single',
+          results: [{ index: 0, agent: 'scout', task: 'Check step 1', sessionFile: childFile, exitCode: 0 }]
+        }
+      },
+      batchBytes: 60,
+      publish: async (sessionId, update) => {
+        published.push({ sessionId, update: update as unknown as Record<string, unknown> })
+      }
+    })
+
+    const childUpdates = published.filter(p => p.sessionId === 'subagent:tc-batch:0')
+    assert.deepEqual(
+      childUpdates.map(p => p.update),
+      [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Check step 1' } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Completed step 1' } }
+      ]
+    )
+
+    const parentUpdates = published.filter(p => p.sessionId === 'parent-1')
+    assert.ok(parentUpdates.some(p => p.update.title === 'Late Title'))
+
+    // Failed async launch must not return a resumable watcher even if status.json looks active.
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(asyncDir, { recursive: true })
+    writeFileSync(join(asyncDir, 'status.json'), JSON.stringify({ state: 'running', steps: [] }))
+
+    const resumable = await replaySubagentToolResult({
+      parentSessionId: 'parent-1',
+      parentCwd: '/tmp/parent',
+      toolCallId: 'tc-err-async',
+      args: { agent: 'worker', task: 'Start bg', async: true },
+      result: {
+        isError: true,
+        details: { mode: 'single', asyncDir, results: [] }
+      },
+      publish: async () => {}
+    })
+    assert.equal(resumable, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
