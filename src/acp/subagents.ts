@@ -1,4 +1,4 @@
-import type { SessionUpdate, Stream } from '@agentclientprotocol/sdk'
+import type { Stream } from '@agentclientprotocol/sdk'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import {
@@ -6,14 +6,17 @@ import {
   buildFallbackTranscriptUpdates,
   translatePiMessageToUpdates,
   type ChildSessionTailBatchResult,
-  type ChildSessionTailResult
+  type ChildSessionTailResult,
+  type ChildTranscriptUpdate,
+  type SubagentSessionMessageUpdate
 } from './subagent-tailer.js'
 
 export {
   ChildSessionTailer,
   translatePiMessageToUpdates,
   type ChildSessionTailBatchResult,
-  type ChildSessionTailResult
+  type ChildSessionTailResult,
+  type SubagentSessionMessageUpdate
 }
 
 export type SubagentStopReason = 'end_turn' | 'cancelled' | 'error'
@@ -30,7 +33,7 @@ export type SubagentSessionUpdate = {
   state?: SubagentStateUpdate
 }
 
-export type SubagentNotificationUpdate = SessionUpdate | SubagentSessionUpdate
+export type SubagentNotificationUpdate = ChildTranscriptUpdate | SubagentSessionUpdate
 
 export type SubagentPublisher = (sessionId: string, update: SubagentNotificationUpdate) => void
 
@@ -71,6 +74,7 @@ export type ResumableChildState = {
   sessionFile?: string
   status: ChildWorkStatus
   tailer?: ChildSessionTailer
+  fallbackEmitted?: boolean
 }
 
 export type ResumableAsyncSubagentRun = {
@@ -198,9 +202,9 @@ function mapStatusString(raw: unknown): ChildWorkStatus | undefined {
 }
 
 function inferResultStatus(record: Record<string, unknown>): ChildWorkStatus {
+  if (record.stopped === true || record.interrupted === true) return 'cancelled'
   const fromProgress = mapStatusString(asRecord(record.progress)?.status)
   if (fromProgress) return fromProgress
-  if (record.stopped === true || record.interrupted === true) return 'cancelled'
   const exitCode = finiteNumber(record.exitCode)
   if ((exitCode !== undefined && exitCode !== 0) || nonEmptyString(record.error) !== undefined) {
     return 'failed'
@@ -256,12 +260,17 @@ function formatChildLabels(snapshot: SubagentChildSnapshot): { title?: string; d
 function createSnapshotCollector() {
   const byKey = new Map<string, SubagentChildSnapshot>()
   const sessionFileToKey = new Map<string, string>()
+  const indexToKey = new Map<number, string>()
 
   const upsert = (preferredKey: string, snapshot: SubagentChildSnapshot): string => {
-    const key = (snapshot.sessionFile ? sessionFileToKey.get(snapshot.sessionFile) : undefined) ?? preferredKey
+    const key =
+      (snapshot.sessionFile ? sessionFileToKey.get(snapshot.sessionFile) : undefined) ??
+      (snapshot.index !== undefined ? indexToKey.get(snapshot.index) : undefined) ??
+      preferredKey
     const merged = mergeChildSnapshot(byKey.get(key), { ...snapshot, key })
     byKey.set(key, merged)
     if (merged.sessionFile) sessionFileToKey.set(merged.sessionFile, key)
+    if (merged.index !== undefined) indexToKey.set(merged.index, key)
     return key
   }
 
@@ -300,17 +309,18 @@ export function extractSubagentRun(result: unknown): ExtractedSubagentRun | null
 
   const asyncDir = absolutePathString(details.asyncDir)
   const collector = createSnapshotCollector()
-  const indexToKey = new Map<number, string>()
 
   const rawResults = Array.isArray(details.results) ? details.results : []
   for (let i = 0; i < rawResults.length; i += 1) {
     const item = asRecord(rawResults[i])
     if (!item) continue
     const index = finiteNumber(item.index) ?? i
-    const preferredKey = nonEmptyString(item.workflowKey) ?? String(index)
+    // Key by index (present on both early progress rows and final results) so
+    // live tracking and session/load replay derive the exact same child sessionId.
+    const key = String(index)
     const progress = asRecord(item.progress)
-    const key = collector.upsert(preferredKey, {
-      key: preferredKey,
+    collector.upsert(key, {
+      key,
       index,
       agent: nonEmptyString(item.agent) ?? nonEmptyString(progress?.agent),
       sessionName: nonEmptyString(item.sessionName) ?? nonEmptyString(progress?.sessionName),
@@ -321,7 +331,6 @@ export function extractSubagentRun(result: unknown): ExtractedSubagentRun | null
       finalOutput: nonEmptyString(item.finalOutput),
       error: nonEmptyString(item.error) ?? nonEmptyString(progress?.error)
     })
-    indexToKey.set(index, key)
   }
 
   const rawProgress = Array.isArray(details.progress) ? details.progress : []
@@ -329,9 +338,9 @@ export function extractSubagentRun(result: unknown): ExtractedSubagentRun | null
     const item = asRecord(rawProgress[i])
     if (!item) continue
     const index = finiteNumber(item.index) ?? i
-    const preferredKey = indexToKey.get(index) ?? String(index)
-    const key = collector.upsert(preferredKey, {
-      key: preferredKey,
+    const key = String(index)
+    collector.upsert(key, {
+      key,
       index,
       agent: nonEmptyString(item.agent),
       sessionName: nonEmptyString(item.sessionName),
@@ -340,7 +349,6 @@ export function extractSubagentRun(result: unknown): ExtractedSubagentRun | null
       status: mapStatusString(item.status) ?? 'running',
       error: nonEmptyString(item.error)
     })
-    indexToKey.set(index, key)
   }
 
   collector.addWorkflowChildren(details.workflowChildren, 'running')
@@ -515,7 +523,11 @@ export class SubagentTracker {
     const run = extractSubagentRun(partialResult)
     if (!run) return
 
-    this.syncSnapshots(toolCallId, run.children, active, { keepRunning: true, stopReason: 'end_turn' })
+    this.syncSnapshots(toolCallId, run.children, active, {
+      keepRunning: true,
+      stopReason: 'end_turn',
+      allowFallback: false
+    })
     this.syncPollTimer()
   }
 
@@ -529,7 +541,11 @@ export class SubagentTracker {
     const watchingAsync = !isError && Boolean(run?.asyncDir)
     const stopReason: SubagentStopReason = this.parentCancelled ? 'cancelled' : isError ? 'error' : 'end_turn'
     const seen = run
-      ? this.syncSnapshots(toolCallId, run.children, active, { keepRunning: watchingAsync, stopReason })
+      ? this.syncSnapshots(toolCallId, run.children, active, {
+          keepRunning: watchingAsync,
+          stopReason,
+          allowFallback: true
+        })
       : new Set<string>()
 
     if (watchingAsync && run?.asyncDir) {
@@ -565,7 +581,7 @@ export class SubagentTracker {
           active: restored.status === 'running',
           sessionFile: restored.sessionFile,
           tailer: restored.tailer,
-          fallbackEmitted: false
+          fallbackEmitted: Boolean(restored.fallbackEmitted)
         }
         this.children.set(restored.childSessionId, child)
         if (restored.status === 'running') {
@@ -614,17 +630,17 @@ export class SubagentTracker {
     toolCallId: string,
     snapshots: SubagentChildSnapshot[],
     group: ChildGroup,
-    opts: { keepRunning: boolean; stopReason: SubagentStopReason }
+    opts: { keepRunning: boolean; stopReason: SubagentStopReason; allowFallback: boolean }
   ): Set<string> {
     const seen = new Set<string>()
     for (const snapshot of snapshots) {
-      const adjusted =
-        !opts.keepRunning && snapshot.status === 'running'
-          ? { ...snapshot, status: stopReasonToStatus(opts.stopReason) }
-          : snapshot
+      const overrideStatus =
+        !opts.keepRunning &&
+        (snapshot.status === 'running' || (opts.stopReason === 'cancelled' && snapshot.status === 'failed'))
+      const adjusted = overrideStatus ? { ...snapshot, status: stopReasonToStatus(opts.stopReason) } : snapshot
       const child = this.upsertChild(toolCallId, adjusted, group)
       seen.add(child.childSessionId)
-      this.syncChild(child, adjusted, { final: adjusted.status !== 'running' })
+      this.syncChild(child, adjusted, { final: adjusted.status !== 'running', allowFallback: opts.allowFallback })
     }
     return seen
   }
@@ -678,15 +694,27 @@ export class SubagentTracker {
     return child
   }
 
-  private syncChild(child: TrackedSubagent, snapshot: SubagentChildSnapshot, opts: { final: boolean }): void {
+  private createTailer(sessionFile: string, childSessionId: string): ChildSessionTailer {
+    return new ChildSessionTailer(sessionFile, {
+      senderSessionId: this.parentSessionId,
+      recipientSessionId: childSessionId
+    })
+  }
+
+  private syncChild(
+    child: TrackedSubagent,
+    snapshot: SubagentChildSnapshot,
+    opts: { final: boolean; allowFallback: boolean }
+  ): void {
     const labels = formatChildLabels(snapshot)
+    const effectiveTitle = child.tailer?.sessionTitle ?? labels.title
     const reportedCwd = snapshot.cwd && snapshot.cwd !== this.parentCwd ? snapshot.cwd : undefined
     const targetState = statusToStateUpdate(snapshot.status)
 
     if (!child.announced) {
       const initialState: SubagentStateUpdate = { state: 'running' }
       child.announced = true
-      child.title = labels.title
+      child.title = effectiveTitle
       child.description = labels.description
       child.cwd = reportedCwd
       child.lastStateKey = stateKey(initialState)
@@ -705,7 +733,7 @@ export class SubagentTracker {
       const patch = applyMetadataPatch(
         child.childSessionId,
         child,
-        { title: labels.title, description: labels.description, cwd: reportedCwd },
+        { title: effectiveTitle, description: labels.description, cwd: reportedCwd },
         this.parentCwd
       )
       if (patch) this.publish(this.parentSessionId, patch)
@@ -713,23 +741,32 @@ export class SubagentTracker {
 
     if (snapshot.sessionFile && snapshot.sessionFile !== child.sessionFile) {
       child.sessionFile = snapshot.sessionFile
-      child.tailer = new ChildSessionTailer(snapshot.sessionFile)
+      child.tailer = this.createTailer(snapshot.sessionFile, child.childSessionId)
     } else if (child.sessionFile && !child.tailer) {
-      child.tailer = new ChildSessionTailer(child.sessionFile)
+      child.tailer = this.createTailer(child.sessionFile, child.childSessionId)
     }
 
     this.drainChildTailer(child, opts.final)
 
-    if (opts.final && !child.fallbackEmitted && !(child.tailer?.emittedTranscript ?? false)) {
+    const hasTranscript = child.tailer?.emittedTranscript ?? false
+    if (opts.final && opts.allowFallback && !child.fallbackEmitted && !hasTranscript) {
       child.fallbackEmitted = true
-      for (const update of buildFallbackTranscriptUpdates(snapshot, child.cwd ?? this.parentCwd)) {
+      const fallbackUpdates = buildFallbackTranscriptUpdates(snapshot, child.cwd ?? this.parentCwd, {
+        senderSessionId: this.parentSessionId,
+        recipientSessionId: child.childSessionId
+      })
+      for (const update of fallbackUpdates) {
         this.publish(child.childSessionId, update)
       }
     }
 
     // Emit terminal state transitions after draining the child's transcript so
-    // the client sees final output before the subagent becomes idle.
-    this.publishState(child, targetState)
+    // the client sees final output before the subagent becomes idle. When a
+    // foreground call is still in progress and no transcript exists yet, defer
+    // idle until the final tool result supplies fallback output.
+    if (opts.allowFallback || targetState.state === 'running' || hasTranscript) {
+      this.publishState(child, targetState)
+    }
   }
 
   private drainChildTailer(child: TrackedSubagent, final: boolean): void {
@@ -780,7 +817,8 @@ export class SubagentTracker {
     const stopReason = status.stopReason ?? 'end_turn'
     const seen = this.syncSnapshots(watcher.toolCallId, status.children, watcher, {
       keepRunning: status.active,
-      stopReason
+      stopReason,
+      allowFallback: true
     })
 
     if (!status.active) {
@@ -833,7 +871,7 @@ export async function replaySubagentToolResult(opts: {
 
   const isError = Boolean(asRecord(opts.result)?.isError)
   const asyncStatus = !isError && run.asyncDir ? readAsyncSubagentStatus(run.asyncDir) : null
-  const isActiveAsync = Boolean(run.asyncDir && asyncStatus?.active)
+  const isActiveAsync = Boolean(!isError && run.asyncDir && asyncStatus?.active !== false)
   const children = asyncStatus && asyncStatus.children.length > 0 ? asyncStatus.children : run.children
   const resumableChildren: ResumableChildState[] = []
 
@@ -841,7 +879,12 @@ export async function replaySubagentToolResult(opts: {
     const childSessionId = makeChildSessionId(opts.toolCallId, snapshot.key)
     const labels = formatChildLabels(snapshot)
     const final = !(isActiveAsync && snapshot.status === 'running')
-    const tailer = snapshot.sessionFile ? new ChildSessionTailer(snapshot.sessionFile) : undefined
+    const tailer = snapshot.sessionFile
+      ? new ChildSessionTailer(snapshot.sessionFile, {
+          senderSessionId: opts.parentSessionId,
+          recipientSessionId: childSessionId
+        })
+      : undefined
 
     const firstBatch = tailer
       ? tailer.readBatch(snapshot.cwd ?? opts.parentCwd, { final, maxBytes: opts.batchBytes })
@@ -886,10 +929,16 @@ export async function replaySubagentToolResult(opts: {
       }
     }
 
-    if (!(tailer?.emittedTranscript ?? false)) {
-      for (const update of buildFallbackTranscriptUpdates(snapshot, effectiveCwd ?? opts.parentCwd, final)) {
+    let fallbackEmitted = false
+    if (final && !(tailer?.emittedTranscript ?? false)) {
+      const fallbackUpdates = buildFallbackTranscriptUpdates(snapshot, effectiveCwd ?? opts.parentCwd, {
+        senderSessionId: opts.parentSessionId,
+        recipientSessionId: childSessionId
+      })
+      for (const update of fallbackUpdates) {
         await opts.publish(childSessionId, update)
       }
+      fallbackEmitted = true
     }
 
     resumableChildren.push({
@@ -900,7 +949,8 @@ export async function replaySubagentToolResult(opts: {
       cwd: meta.cwd,
       sessionFile: snapshot.sessionFile,
       status: snapshot.status,
-      tailer
+      tailer,
+      fallbackEmitted
     })
   }
 

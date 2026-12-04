@@ -14,8 +14,18 @@ import {
 import { normalizePiMessageText } from './translate/pi-messages.js'
 import { toToolCallLocations, toToolKind, toolResultToText } from './translate/pi-tools.js'
 
+export type SubagentSessionMessageUpdate = {
+  sessionUpdate: 'session_message'
+  messageId: string
+  senderSessionId?: string
+  recipientSessionId?: string
+  content: ContentBlock[]
+}
+
+export type ChildTranscriptUpdate = SessionUpdate | SubagentSessionMessageUpdate
+
 export type ChildSessionTailResult = {
-  updates: SessionUpdate[]
+  updates: ChildTranscriptUpdate[]
   cwd?: string
   title?: string
 }
@@ -32,9 +42,16 @@ export type FallbackTranscriptInput = {
   error?: string
 }
 
-type ToolTrackingState = {
+export type MessageParticipantContext = {
+  messageId?: string
+  senderSessionId?: string
+  recipientSessionId?: string
+}
+
+export type ToolTrackingState = {
   emittedToolCalls: Set<string>
   bashToolCalls: Set<string>
+  messageSeq?: number
 }
 
 const DEFAULT_BATCH_BYTES = 4 * 1024 * 1024
@@ -57,13 +74,24 @@ function absolutePathString(value: unknown): string | undefined {
   return path && isAbsolute(path) ? path : undefined
 }
 
-function textChunk(
-  sessionUpdate: 'user_message_chunk' | 'agent_message_chunk' | 'agent_thought_chunk',
-  text: string
-): SessionUpdate {
+function textChunk(sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk', text: string): SessionUpdate {
   return {
     sessionUpdate,
     content: { type: 'text', text } satisfies ContentBlock
+  }
+}
+
+function sessionMessage(
+  text: string,
+  messageId: string,
+  ctx?: MessageParticipantContext
+): SubagentSessionMessageUpdate {
+  return {
+    sessionUpdate: 'session_message',
+    messageId,
+    ...(ctx?.senderSessionId ? { senderSessionId: ctx.senderSessionId } : {}),
+    ...(ctx?.recipientSessionId ? { recipientSessionId: ctx.recipientSessionId } : {}),
+    content: [{ type: 'text', text }]
   }
 }
 
@@ -100,16 +128,25 @@ function makeToolCallUpdate(
   }
 }
 
-export function translatePiMessageToUpdates(message: unknown, cwd: string, state: ToolTrackingState): SessionUpdate[] {
+export function translatePiMessageToUpdates(
+  message: unknown,
+  cwd: string,
+  state: ToolTrackingState,
+  ctx?: MessageParticipantContext
+): ChildTranscriptUpdate[] {
   const record = asRecord(message)
   if (!record) return []
 
   const role = nonEmptyString(record.role)
-  const updates: SessionUpdate[] = []
+  const updates: ChildTranscriptUpdate[] = []
 
   if (role === 'user') {
     const text = normalizePiMessageText(record.content)
-    if (text) updates.push(textChunk('user_message_chunk', text))
+    if (text) {
+      state.messageSeq = (state.messageSeq ?? 0) + 1
+      const messageId = nonEmptyString(ctx?.messageId) ?? `msg-${state.messageSeq}`
+      updates.push(sessionMessage(text, messageId, ctx))
+    }
     return updates
   }
 
@@ -184,22 +221,23 @@ export function translatePiMessageToUpdates(message: unknown, cwd: string, state
 export function buildFallbackTranscriptUpdates(
   snapshot: FallbackTranscriptInput,
   cwd: string,
-  includeSummary = true
-): SessionUpdate[] {
-  const updates: SessionUpdate[] = []
+  opts?: Omit<MessageParticipantContext, 'messageId'>
+): ChildTranscriptUpdate[] {
+  const updates: ChildTranscriptUpdate[] = []
   if (snapshot.messages && snapshot.messages.length > 0) {
     const toolState: ToolTrackingState = {
       emittedToolCalls: new Set<string>(),
       bashToolCalls: new Set<string>()
     }
     for (const message of snapshot.messages) {
-      updates.push(...translatePiMessageToUpdates(message, cwd, toolState))
+      updates.push(...translatePiMessageToUpdates(message, cwd, toolState, opts))
     }
     if (updates.length > 0) return updates
   }
 
-  if (!includeSummary) return updates
-  if (snapshot.task) updates.push(textChunk('user_message_chunk', snapshot.task))
+  if (snapshot.task) {
+    updates.push(sessionMessage(snapshot.task, 'task', opts))
+  }
   const output = snapshot.finalOutput ?? snapshot.error
   if (output) updates.push(textChunk('agent_message_chunk', output))
   return updates
@@ -208,6 +246,8 @@ export function buildFallbackTranscriptUpdates(
 export class ChildSessionTailer {
   readonly path: string
   private readonly maxLineBytes: number
+  private readonly senderSessionId?: string
+  private readonly recipientSessionId?: string
   private byteOffset = 0
   private pendingChunks: Buffer[] = []
   private pendingBytes = 0
@@ -217,11 +257,14 @@ export class ChildSessionTailer {
     bashToolCalls: new Set<string>()
   }
   private sessionCwd: string | undefined
+  sessionTitle: string | undefined
   emittedTranscript = false
 
-  constructor(path: string, opts?: { maxLineBytes?: number }) {
+  constructor(path: string, opts?: { maxLineBytes?: number; senderSessionId?: string; recipientSessionId?: string }) {
     this.path = path
     this.maxLineBytes = Math.max(1, opts?.maxLineBytes ?? MAX_LINE_BYTES)
+    this.senderSessionId = opts?.senderSessionId
+    this.recipientSessionId = opts?.recipientSessionId
   }
 
   private resetLineBuffer(): void {
@@ -265,9 +308,16 @@ export class ChildSessionTailer {
       }
     } else if (entryType === 'session_info') {
       const name = nonEmptyString(entry.name)
-      if (name) acc.title = name
+      if (name) {
+        this.sessionTitle = name
+        acc.title = name
+      }
     } else if (entryType === 'message') {
-      const translated = translatePiMessageToUpdates(entry.message, this.sessionCwd ?? fallbackCwd, this.toolState)
+      const translated = translatePiMessageToUpdates(entry.message, this.sessionCwd ?? fallbackCwd, this.toolState, {
+        messageId: nonEmptyString(entry.id),
+        senderSessionId: this.senderSessionId,
+        recipientSessionId: this.recipientSessionId
+      })
       if (translated.length > 0) {
         this.emittedTranscript = true
         acc.updates.push(...translated)
@@ -317,6 +367,7 @@ export class ChildSessionTailer {
       let truncated = false
       if (fileSize < this.byteOffset) {
         this.byteOffset = 0
+        this.toolState.messageSeq = 0
         this.resetLineBuffer()
         truncated = true
       }
@@ -375,7 +426,7 @@ export class ChildSessionTailer {
       return { updates, cwd, title }
     }
 
-    const updates: SessionUpdate[] = []
+    const updates: ChildTranscriptUpdate[] = []
     let cwd: string | undefined
     let title: string | undefined
     while (true) {

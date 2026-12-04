@@ -7,7 +7,11 @@ import { join } from 'node:path'
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { PiAcpSession } from '../../src/acp/session.js'
-import { preserveSubagentsCapabilityStream, type SubagentSessionUpdate } from '../../src/acp/subagents.js'
+import {
+  preserveSubagentsCapabilityStream,
+  type SubagentSessionMessageUpdate,
+  type SubagentSessionUpdate
+} from '../../src/acp/subagents.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
@@ -50,13 +54,31 @@ function subagentUpdates(conn: FakeAgentSideConnection, parentSessionId?: string
 function hasChildChunk(
   conn: FakeAgentSideConnection,
   childSessionId: string,
-  kind: 'user_message_chunk' | 'agent_message_chunk',
+  kind: 'agent_message_chunk',
   text?: string
 ): boolean {
   return conn.updates.some(u => {
     if (u.sessionId !== childSessionId) return false
     const update = u.update as unknown as TextChunkUpdate
     return update.sessionUpdate === kind && (text === undefined || update.content?.text === text)
+  })
+}
+
+function hasChildSessionMessage(
+  conn: FakeAgentSideConnection,
+  childSessionId: string,
+  opts: { text?: string; senderSessionId?: string } = {}
+): boolean {
+  return conn.updates.some(u => {
+    if (u.sessionId !== childSessionId) return false
+    const update = u.update as unknown as Partial<SubagentSessionMessageUpdate>
+    if (update.sessionUpdate !== 'session_message' || !update.messageId) return false
+    if (opts.senderSessionId !== undefined && update.senderSessionId !== opts.senderSessionId) return false
+    if (update.recipientSessionId !== childSessionId) return false
+    if (opts.text !== undefined) {
+      return Boolean(update.content?.some(block => block.type === 'text' && block.text === opts.text))
+    }
+    return true
   })
 }
 
@@ -159,7 +181,9 @@ test('PiAcpSession: streams foreground subagent child transcript live and transi
     })
 
     const childSessionId = 'subagent:tc-fg:0'
-    await waitFor(() => hasChildChunk(conn, childSessionId, 'user_message_chunk'))
+    await waitFor(() =>
+      hasChildSessionMessage(conn, childSessionId, { text: 'Audit login', senderSessionId: 'parent-fg' })
+    )
 
     appendFileSync(
       childSessionFile,
@@ -294,10 +318,11 @@ test('PiAcpSession: supports multi-child workflows, fallback transcripts, manage
     proc.emit({ type: 'agent_settled' })
     await turn2
 
-    for (const [childId, expectedText] of [
-      ['subagent:tc-wf:step-a', 'Result A'],
-      ['subagent:tc-wf:step-b', 'Result B']
+    for (const [childId, expectedTask, expectedText] of [
+      ['subagent:tc-wf:0', 'Step A', 'Result A'],
+      ['subagent:tc-wf:1', 'Step B', 'Result B']
     ] as const) {
+      assert.ok(hasChildSessionMessage(conn, childId, { text: expectedTask, senderSessionId: 'parent-multi' }))
       const announceIdx = conn.updates.findIndex(
         u =>
           u.sessionId === 'parent-multi' &&
@@ -409,7 +434,9 @@ test('PiAcpSession: watches async subagent status.json after tool_execution_end 
     await turn
 
     const childSessionId = 'subagent:tc-async:bg-1'
-    await waitFor(() => hasChildChunk(conn, childSessionId, 'user_message_chunk'))
+    await waitFor(() =>
+      hasChildSessionMessage(conn, childSessionId, { text: 'Background job', senderSessionId: 'parent-async' })
+    )
     assert.equal(
       subagentUpdates(conn, 'parent-async').some(u => u.state?.state === 'idle'),
       false
@@ -769,8 +796,18 @@ test('PiAcpSession: failed async launch transitions running children to error id
   }
 })
 
-test('PiAcpSession: correlates progress index with final workflowKey without creating duplicate child sessions', async () => {
+test('PiAcpSession: correlates progress index with final workflowKey and matches loadSession replay ID', async () => {
+  const originalSpawn = PiRpcProcess.spawn
   const { proc, conn, session } = createTestSession({ sessionId: 'parent-alias', supportsSubagents: true })
+  const finalResult = {
+    content: [{ type: 'text', text: 'Result A' }],
+    details: {
+      mode: 'parallel',
+      results: [
+        { index: 0, workflowKey: 'step-a', agent: 'scout', task: 'Step A', finalOutput: 'Result A', exitCode: 0 }
+      ]
+    }
+  }
 
   try {
     const turn = session.prompt('run keyed step')
@@ -794,24 +831,268 @@ test('PiAcpSession: correlates progress index with final workflowKey without cre
       toolCallId: 'tc-alias',
       toolName: 'subagent',
       isError: false,
+      result: finalResult
+    })
+    proc.emit({ type: 'agent_settled' })
+    await turn
+
+    const liveIds = [...new Set(subagentUpdates(conn, 'parent-alias').map(u => u.sessionId))]
+    assert.deepEqual(liveIds, ['subagent:tc-alias:0'])
+    assert.deepEqual(subagentUpdates(conn, 'parent-alias').at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
+    assert.ok(hasChildChunk(conn, 'subagent:tc-alias:0', 'agent_message_chunk', 'Result A'))
+
+    // Replaying the same completed toolResult via loadSession must produce the exact same child session ID.
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = makeMockRpc([
+      {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'tc-alias', name: 'subagent', arguments: { agent: 'scout', task: 'Step A' } }]
+      },
+      { role: 'toolResult', toolCallId: 'tc-alias', toolName: 'subagent', isError: false, ...finalResult }
+    ])
+    const replayConn = new FakeAgentSideConnection()
+    const agent = new PiAcpAgent(asAgentConn(replayConn))
+    ;(agent as unknown as { store: unknown }).store = makeFakeStore('parent-alias')
+    try {
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: { subagents: {} } } as never)
+      await agent.loadSession({ sessionId: 'parent-alias', cwd: '/tmp/project', mcpServers: [] } as never)
+      const replayIds = [...new Set(subagentUpdates(replayConn, 'parent-alias').map(u => u.sessionId))]
+      assert.deepEqual(replayIds, liveIds)
+    } finally {
+      agent.dispose()
+    }
+  } finally {
+    PiRpcProcess.spawn = originalSpawn
+    session.dispose()
+  }
+})
+
+test('PiAcpSession: preserves session_info title across progress updates, defers fallback until tool end, and maps stopped/failed cancel to cancelled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-edge-subagent-'))
+  const titledFile = join(dir, 'titled.jsonl')
+  const { proc, conn, session } = createTestSession({
+    sessionId: 'parent-edge',
+    supportsSubagents: true,
+    subagentPollIntervalMs: 20
+  })
+
+  try {
+    // 1) session_info title is preserved across subsequent progress updates.
+    writeFileSync(
+      titledFile,
+      [
+        JSON.stringify({ type: 'session_info', name: 'Deep Audit' }),
+        JSON.stringify({ type: 'message', message: { role: 'user', content: 'Audit login' } })
+      ].join('\n') + '\n'
+    )
+
+    const turn1 = session.prompt('titled run')
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-title',
+      toolName: 'subagent',
+      args: { agent: 'scout', task: 'Audit login' }
+    })
+    proc.emit({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-title',
+      toolName: 'subagent',
+      partialResult: {
+        content: [{ type: 'text', text: 'running' }],
+        details: {
+          mode: 'single',
+          progress: [{ index: 0, agent: 'scout', task: 'Audit login', sessionFile: titledFile, status: 'running' }]
+        }
+      }
+    })
+    await waitFor(() =>
+      subagentUpdates(conn, 'parent-edge').some(u => u.sessionId === 'subagent:tc-title:0' && u.title === 'Deep Audit')
+    )
+    proc.emit({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-title',
+      toolName: 'subagent',
+      partialResult: {
+        content: [{ type: 'text', text: 'still running' }],
+        details: {
+          mode: 'single',
+          progress: [{ index: 0, agent: 'scout', task: 'Audit login', sessionFile: titledFile, status: 'running' }]
+        }
+      }
+    })
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-title',
+      toolName: 'subagent',
+      isError: false,
       result: {
-        content: [{ type: 'text', text: 'Result A' }],
+        content: [{ type: 'text', text: 'done' }],
+        details: {
+          mode: 'single',
+          results: [{ index: 0, agent: 'scout', task: 'Audit login', sessionFile: titledFile, exitCode: 0 }]
+        }
+      }
+    })
+    proc.emit({ type: 'agent_settled' })
+    await turn1
+
+    const emittedTitles = subagentUpdates(conn, 'parent-edge')
+      .filter(u => u.sessionId === 'subagent:tc-title:0' && u.title)
+      .map(u => u.title)
+    assert.deepEqual(emittedTitles, ['Audit login', 'Deep Audit'])
+
+    // 2) Completed progress row without sessionFile defers fallback until tool_execution_end so finalOutput is emitted.
+    const turn2 = session.prompt('deferred fallback')
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-defer',
+      toolName: 'subagent',
+      args: { tasks: [{ agent: 'scout', task: 'Fast step' }] }
+    })
+    proc.emit({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-defer',
+      toolName: 'subagent',
+      partialResult: {
+        content: [{ type: 'text', text: 'step 1 done' }],
         details: {
           mode: 'parallel',
+          progress: [{ index: 0, agent: 'scout', task: 'Fast step', status: 'completed' }]
+        }
+      }
+    })
+    assert.equal(
+      subagentUpdates(conn, 'parent-edge').some(
+        u => u.sessionId === 'subagent:tc-defer:0' && u.state?.state === 'idle'
+      ),
+      false
+    )
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-defer',
+      toolName: 'subagent',
+      isError: false,
+      result: {
+        content: [{ type: 'text', text: 'all done' }],
+        details: {
+          mode: 'parallel',
+          results: [{ index: 0, agent: 'scout', task: 'Fast step', finalOutput: 'Fast result', exitCode: 0 }]
+        }
+      }
+    })
+    proc.emit({ type: 'agent_settled' })
+    await turn2
+
+    assert.ok(
+      hasChildSessionMessage(conn, 'subagent:tc-defer:0', { text: 'Fast step', senderSessionId: 'parent-edge' })
+    )
+    assert.ok(hasChildChunk(conn, 'subagent:tc-defer:0', 'agent_message_chunk', 'Fast result'))
+    assert.deepEqual(
+      subagentUpdates(conn, 'parent-edge')
+        .filter(u => u.sessionId === 'subagent:tc-defer:0')
+        .at(-1)?.state,
+      { state: 'idle', stopReason: 'end_turn' }
+    )
+
+    // 3) Parent cancel overrides a failed child snapshot (and stopped: true + progress.status: 'failed') to cancelled.
+    const turn3 = session.prompt('cancel failed child')
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-stop',
+      toolName: 'subagent',
+      args: { agent: 'worker', task: 'Interruptible' }
+    })
+    await session.cancel()
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-stop',
+      toolName: 'subagent',
+      isError: true,
+      result: {
+        content: [{ type: 'text', text: 'stopped' }],
+        details: {
+          mode: 'single',
           results: [
-            { index: 0, workflowKey: 'step-a', agent: 'scout', task: 'Step A', finalOutput: 'Result A', exitCode: 0 }
+            {
+              index: 0,
+              agent: 'worker',
+              task: 'Interruptible',
+              exitCode: 143,
+              stopped: true,
+              progress: { status: 'failed' }
+            }
           ]
         }
       }
     })
     proc.emit({ type: 'agent_settled' })
-    await turn
-
-    const updates = subagentUpdates(conn, 'parent-alias')
-    assert.deepEqual([...new Set(updates.map(u => u.sessionId))], ['subagent:tc-alias:0'])
-    assert.deepEqual(updates.at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
-    assert.ok(hasChildChunk(conn, 'subagent:tc-alias:0', 'agent_message_chunk', 'Result A'))
+    assert.equal(await turn3, 'cancelled')
+    assert.deepEqual(
+      subagentUpdates(conn, 'parent-edge')
+        .filter(u => u.sessionId === 'subagent:tc-stop:0')
+        .at(-1)?.state,
+      { state: 'idle', stopReason: 'cancelled' }
+    )
   } finally {
     session.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('PiAcpAgent: loadSession does not duplicate fallback chunks for already-completed children when resuming an active async run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-resume-dedup-'))
+  const asyncDir = join(dir, 'async')
+  const originalSpawn = PiRpcProcess.spawn
+
+  try {
+    mkdirSync(asyncDir, { recursive: true })
+    writeFileSync(
+      join(asyncDir, 'status.json'),
+      JSON.stringify({
+        state: 'running',
+        steps: [
+          { childId: 'done-step', agent: 'scout', description: 'Already done', status: 'complete' },
+          { childId: 'live-step', agent: 'worker', description: 'Still running', status: 'running' }
+        ]
+      })
+    )
+    ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = makeMockRpc([
+      {
+        role: 'assistant',
+        content: [
+          { type: 'toolCall', id: 'tc-mix', name: 'subagent', arguments: { agent: 'worker', task: 'Run', async: true } }
+        ]
+      },
+      {
+        role: 'toolResult',
+        toolCallId: 'tc-mix',
+        toolName: 'subagent',
+        isError: false,
+        content: [{ type: 'text', text: 'Started async' }],
+        details: { mode: 'parallel', asyncDir, results: [] }
+      }
+    ])
+
+    const conn = new FakeAgentSideConnection()
+    const agent = new PiAcpAgent(asAgentConn(conn))
+    ;(agent as unknown as { store: unknown }).store = makeFakeStore('s-mix')
+    try {
+      await agent.initialize({ protocolVersion: 1, clientCapabilities: { subagents: {} } } as never)
+      await agent.loadSession({ sessionId: 's-mix', cwd: '/tmp/project', mcpServers: [] } as never)
+
+      // Allow the resumed watcher's immediate poll to execute.
+      await new Promise(resolve => setTimeout(resolve, 60))
+
+      const doneMessages = conn.updates.filter(
+        u =>
+          u.sessionId === 'subagent:tc-mix:done-step' &&
+          (u.update as { sessionUpdate?: string }).sessionUpdate === 'session_message'
+      )
+      assert.equal(doneMessages.length, 1)
+    } finally {
+      agent.dispose()
+    }
+  } finally {
+    PiRpcProcess.spawn = originalSpawn
+    rmSync(dir, { recursive: true, force: true })
   }
 })

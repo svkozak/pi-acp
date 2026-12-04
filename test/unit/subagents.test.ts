@@ -172,7 +172,11 @@ test('ChildSessionTailer streams incremental JSONL lines safely across partial w
     assert.equal(first.cwd, '/tmp/child-cwd')
     assert.equal(first.title, 'Deep Audit')
     assert.deepEqual(first.updates, [
-      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Check UTF-8: café 🚀' } }
+      {
+        sessionUpdate: 'session_message',
+        messageId: 'msg-1',
+        content: [{ type: 'text', text: 'Check UTF-8: café 🚀' }]
+      }
     ])
 
     // Append a partial JSON line without trailing newline — must wait until completed while live.
@@ -288,7 +292,7 @@ test('ChildSessionTailer drains multi-batch transcripts through EOF without spli
   try {
     const lines = [
       JSON.stringify({ type: 'session', cwd: '/tmp/child-cwd' }),
-      JSON.stringify({ type: 'message', message: { role: 'user', content: 'First café 🚀 payload' } }),
+      JSON.stringify({ type: 'message', id: 'u1', message: { role: 'user', content: 'First café 🚀 payload' } }),
       JSON.stringify({
         type: 'message',
         message: { role: 'assistant', content: [{ type: 'text', text: 'Second naïve ✨ response' }] }
@@ -307,7 +311,7 @@ test('ChildSessionTailer drains multi-batch transcripts through EOF without spli
     assert.equal(drained.cwd, '/tmp/child-cwd')
     assert.equal(drained.title, 'Final Title')
     assert.deepEqual(drained.updates, [
-      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First café 🚀 payload' } },
+      { sessionUpdate: 'session_message', messageId: 'u1', content: [{ type: 'text', text: 'First café 🚀 payload' }] },
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Second naïve ✨ response' } },
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Third trailing record without newline' } }
     ])
@@ -370,10 +374,28 @@ test('ChildSessionTailer advances past single records larger than the live batch
   }
 })
 
-test('replaySubagentToolResult drains multi-batch transcripts and ignores active asyncDir on error results', async () => {
+test('extractSubagentRun classifies stopped or interrupted results as cancelled even when progress.status is failed', () => {
+  const run = extractSubagentRun({
+    details: {
+      mode: 'single',
+      results: [
+        { index: 0, agent: 'worker', stopped: true, exitCode: 143, progress: { status: 'failed' } },
+        { index: 1, agent: 'scout', interrupted: true, exitCode: 1, progress: { status: 'failed' } }
+      ]
+    }
+  })
+
+  assert.ok(run)
+  assert.equal(run.children.length, 2)
+  assert.equal(run.children[0].status, 'cancelled')
+  assert.equal(run.children[1].status, 'cancelled')
+})
+
+test('replaySubagentToolResult drains multi-batch transcripts, keeps missing status.json resumable, and skips errored async launches', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-acp-replay-'))
   const childFile = join(dir, 'child.jsonl')
   const asyncDir = join(dir, 'async-err')
+  const transientDir = join(dir, 'async-transient')
 
   try {
     writeFileSync(
@@ -412,7 +434,13 @@ test('replaySubagentToolResult drains multi-batch transcripts and ignores active
     assert.deepEqual(
       childUpdates.map(p => p.update),
       [
-        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Check step 1' } },
+        {
+          sessionUpdate: 'session_message',
+          messageId: 'msg-1',
+          senderSessionId: 'parent-1',
+          recipientSessionId: 'subagent:tc-batch:0',
+          content: [{ type: 'text', text: 'Check step 1' }]
+        },
         { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Completed step 1' } }
       ]
     )
@@ -420,8 +448,25 @@ test('replaySubagentToolResult drains multi-batch transcripts and ignores active
     const parentUpdates = published.filter(p => p.sessionId === 'parent-1')
     assert.ok(parentUpdates.some(p => p.update.title === 'Late Title'))
 
-    // Failed async launch must not return a resumable watcher even if status.json looks active.
+    // Missing or temporarily malformed status.json keeps a successful async run resumable.
     const { mkdirSync } = await import('node:fs')
+    mkdirSync(transientDir, { recursive: true })
+    writeFileSync(join(transientDir, 'status.json'), '{not-json')
+    const transientResumable = await replaySubagentToolResult({
+      parentSessionId: 'parent-1',
+      parentCwd: '/tmp/parent',
+      toolCallId: 'tc-transient-async',
+      args: { agent: 'worker', task: 'Start bg', async: true },
+      result: {
+        isError: false,
+        details: { mode: 'single', asyncDir: transientDir, results: [] }
+      },
+      publish: async () => {}
+    })
+    assert.ok(transientResumable)
+    assert.equal(transientResumable.asyncDir, transientDir)
+
+    // Failed async launch must not return a resumable watcher even if status.json looks active.
     mkdirSync(asyncDir, { recursive: true })
     writeFileSync(join(asyncDir, 'status.json'), JSON.stringify({ state: 'running', steps: [] }))
 
