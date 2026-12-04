@@ -5,8 +5,7 @@ import type {
   PermissionOption,
   SessionUpdate,
   ToolCallContent,
-  ToolCallLocation,
-  ToolKind
+  ToolCallLocation
 } from '@agentclientprotocol/sdk'
 import { RequestError } from '@agentclientprotocol/sdk'
 import { readFileSync } from 'node:fs'
@@ -21,6 +20,7 @@ import {
 import { maybeAuthRequiredError } from './auth-required.js'
 import { SessionStore } from './session-store.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
+import { SubagentTracker, type ResumableAsyncSubagentRun, type SubagentNotificationUpdate } from './subagents.js'
 import {
   bashCommand,
   bashExitCode,
@@ -32,7 +32,7 @@ import {
   bashTerminalOutputMeta,
   isBashTool
 } from './translate/bash.js'
-import { toolResultToText } from './translate/pi-tools.js'
+import { getToolPath, toToolCallLocations, toToolKind, toolResultToText } from './translate/pi-tools.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -40,6 +40,8 @@ type SessionCreateParams = {
   conn: AgentSideConnection
   fileCommands?: import('./slash-commands.js').FileSlashCommand[]
   piCommand?: string
+  supportsSubagents?: boolean
+  subagentPollIntervalMs?: number
 }
 
 export type StopReason = 'end_turn' | 'cancelled' | 'error'
@@ -96,13 +98,6 @@ function findUniqueLineNumber(text: string, needle: string): number | undefined 
     if (text.charCodeAt(i) === 10) line += 1
   }
   return line
-}
-
-function getToolPath(args: unknown): string | undefined {
-  const record = args as { path?: unknown; file_path?: unknown } | null | undefined
-  if (typeof record?.path === 'string') return record.path
-  if (typeof record?.file_path === 'string') return record.file_path
-  return undefined
 }
 
 // Match pi's current edit schema: { path, edits: [{ oldText, newText }] }, with
@@ -162,14 +157,6 @@ function getEditOldTexts(args: unknown): string[] {
   return oldTexts
 }
 
-function toToolCallLocations(args: unknown, cwd: string, line?: number): ToolCallLocation[] | undefined {
-  const path = getToolPath(args)
-  if (!path) return undefined
-
-  const resolvedPath = isAbsolute(path) ? path : resolvePath(cwd, path)
-  return [{ path: resolvedPath, ...(typeof line === 'number' ? { line } : {}) }]
-}
-
 export class SessionManager {
   private sessions = new Map<string, PiAcpSession>()
   private readonly store = new SessionStore()
@@ -191,6 +178,11 @@ export class SessionManager {
   close(sessionId: string): void {
     const s = this.sessions.get(sessionId)
     if (!s) return
+    try {
+      s.dispose()
+    } catch {
+      // ignore
+    }
     try {
       s.proc.dispose?.()
     } catch {
@@ -244,7 +236,9 @@ export class SessionManager {
       proc,
       conn: params.conn,
       fileCommands: params.fileCommands ?? [],
-      autoTitle: true
+      autoTitle: true,
+      supportsSubagents: params.supportsSubagents,
+      subagentPollIntervalMs: params.subagentPollIntervalMs
     })
 
     this.sessions.set(sessionId, session)
@@ -272,7 +266,9 @@ export class SessionManager {
       proc: params.proc,
       conn: params.conn,
       fileCommands: params.fileCommands ?? [],
-      autoTitle: false
+      autoTitle: false,
+      supportsSubagents: params.supportsSubagents,
+      subagentPollIntervalMs: params.subagentPollIntervalMs
     })
 
     this.sessions.set(sessionId, session)
@@ -319,6 +315,7 @@ export class PiAcpSession {
   private fileMutationToolCallIds = new Set<string>()
   private bashToolCallIds = new Set<string>()
   private bashOutputSnapshots = new Map<string, string>()
+  private readonly subagents: SubagentTracker | null
 
   // Ensure `session/update` notifications are sent in order and can be awaited
   // before completing a `session/prompt` request.
@@ -332,6 +329,8 @@ export class PiAcpSession {
     conn: AgentSideConnection
     fileCommands?: FileSlashCommand[]
     autoTitle?: boolean
+    supportsSubagents?: boolean
+    subagentPollIntervalMs?: number
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -340,8 +339,24 @@ export class PiAcpSession {
     this.conn = opts.conn
     this.fileCommands = opts.fileCommands ?? []
     this.initialTitlePending = opts.autoTitle ?? false
+    this.subagents = opts.supportsSubagents
+      ? new SubagentTracker({
+          parentSessionId: this.sessionId,
+          parentCwd: this.cwd,
+          publish: (sessionId, update) => this.emitForSession(sessionId, update),
+          pollIntervalMs: opts.subagentPollIntervalMs
+        })
+      : null
 
     this.proc.onEvent(ev => this.handlePiEvent(ev))
+  }
+
+  dispose(): void {
+    this.subagents?.dispose()
+  }
+
+  resumeSubagents(runs: ResumableAsyncSubagentRun[]): void {
+    this.subagents?.resumeAsyncRuns(runs)
   }
 
   setStartupInfo(text: string) {
@@ -405,6 +420,7 @@ export class PiAcpSession {
   async cancel(): Promise<void> {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
+    this.subagents?.onParentCancelled()
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
@@ -475,12 +491,16 @@ export class PiAcpSession {
   }
 
   private emit(update: SessionUpdate): void {
-    // Serialize update delivery.
+    this.emitForSession(this.sessionId, update)
+  }
+
+  private emitForSession(sessionId: string, update: SubagentNotificationUpdate): void {
+    // Serialize update delivery across parent and child session notifications.
     this.lastEmit = this.lastEmit
       .then(() =>
         this.conn.sessionUpdate({
-          sessionId: this.sessionId,
-          update
+          sessionId,
+          update: update as SessionUpdate
         })
       )
       .catch(() => {
@@ -810,6 +830,7 @@ export class PiAcpSession {
           })
         }
 
+        this.subagents?.onToolStart(toolCallId, toolName, args)
         break
       }
 
@@ -834,6 +855,7 @@ export class PiAcpSession {
             : undefined,
           ...(this.fileMutationToolCallIds.has(toolCallId) ? {} : { rawOutput: partial })
         })
+        this.subagents?.onToolUpdate(toolCallId, partial)
         break
       }
 
@@ -892,6 +914,7 @@ export class PiAcpSession {
           ...(hasStructuredDiff ? {} : { rawOutput: result })
         })
 
+        this.subagents?.onToolEnd(toolCallId, result, isError)
         this.cleanupToolCall(toolCallId)
         break
       }
@@ -1123,18 +1146,4 @@ function formatAutoRetryMessage(ev: PiRpcEvent): string {
   if (delayMs > 0 && delaySeconds === 0) delaySeconds = 1
 
   return `Retrying (attempt ${attempt}/${maxAttempts}, waiting ${delaySeconds}s)...`
-}
-
-function toToolKind(toolName: string): ToolKind {
-  switch (toolName) {
-    case 'read':
-      return 'read'
-    case 'write':
-    case 'edit':
-      return 'edit'
-    case 'bash':
-      return 'execute'
-    default:
-      return 'other'
-  }
 }

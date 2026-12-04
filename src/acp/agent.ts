@@ -15,6 +15,7 @@ import {
   type PromptResponse,
   type SessionConfigOption,
   type SessionInfo,
+  type SessionUpdate,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
@@ -26,6 +27,12 @@ import {
 import { getAuthMethods } from './auth.js'
 import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
+import {
+  clientSupportsSubagents,
+  isSubagentTool,
+  replaySubagentToolResult,
+  type ResumableAsyncSubagentRun
+} from './subagents.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
@@ -131,6 +138,7 @@ export class PiAcpAgent implements ACPAgent {
 
   // Remember recent session cwd and use it as the default filter.
   private lastSessionCwd: string | null = null
+  private supportsSubagents = false
 
   constructor(conn: AgentSideConnection, _config?: unknown) {
     this.conn = conn
@@ -215,7 +223,8 @@ export class PiAcpAgent implements ACPAgent {
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
         proc,
-        fileCommands
+        fileCommands,
+        supportsSubagents: this.supportsSubagents
       })
 
       this.lastSessionCwd = cwd
@@ -240,6 +249,7 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
+    this.supportsSubagents = clientSupportsSubagents((params as { clientCapabilities?: unknown }).clientCapabilities)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -287,7 +297,8 @@ export class PiAcpAgent implements ACPAgent {
       mcpServers: params.mcpServers,
       conn: this.conn,
       fileCommands,
-      piCommand: process.env.PI_ACP_PI_COMMAND
+      piCommand: process.env.PI_ACP_PI_COMMAND,
+      supportsSubagents: this.supportsSubagents
     })
 
     // Fetch state + models once (parallel) to reduce startup latency.
@@ -976,6 +987,8 @@ export class PiAcpAgent implements ACPAgent {
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
+    const subagentArgsByToolCallId = new Map<string, unknown>()
+    const resumableSubagents: ResumableAsyncSubagentRun[] = []
 
     for (const m of messages) {
       const role = String(m?.role ?? '')
@@ -994,6 +1007,20 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (role === 'assistant') {
+        if (this.supportsSubagents && Array.isArray(m?.content)) {
+          for (const block of m.content) {
+            if (
+              block &&
+              typeof block === 'object' &&
+              (block as { type?: unknown }).type === 'toolCall' &&
+              isSubagentTool(String((block as { name?: unknown }).name ?? ''))
+            ) {
+              const id = String((block as { id?: unknown }).id ?? '')
+              if (id) subagentArgsByToolCallId.set(id, (block as { arguments?: unknown }).arguments)
+            }
+          }
+        }
+
         const text = normalizePiAssistantText(m?.content)
         if (text) {
           await this.conn.sessionUpdate({
@@ -1067,6 +1094,23 @@ export class PiAcpAgent implements ACPAgent {
             rawOutput: m
           }
         })
+
+        if (this.supportsSubagents && isSubagentTool(toolName)) {
+          const resumable = await replaySubagentToolResult({
+            parentSessionId: session.sessionId,
+            parentCwd: params.cwd,
+            toolCallId,
+            args: subagentArgsByToolCallId.get(toolCallId),
+            result: m,
+            publish: async (targetSessionId, update) => {
+              await this.conn.sessionUpdate({
+                sessionId: targetSessionId,
+                update: update as SessionUpdate
+              })
+            }
+          })
+          if (resumable) resumableSubagents.push(resumable)
+        }
       }
     }
 
@@ -1084,6 +1128,10 @@ export class PiAcpAgent implements ACPAgent {
     // Advertise slash commands after the response so the client knows the session exists.
     setTimeout(() => {
       void (async () => {
+        if (resumableSubagents.length > 0) {
+          session.resumeSubagents(resumableSubagents)
+        }
+
         await session.publishContextUsage()
 
         try {
