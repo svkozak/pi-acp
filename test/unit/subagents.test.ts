@@ -95,12 +95,34 @@ test('extractSubagentRun parses single, workflow, and async runs and deduplicate
     }
   })
   assert.ok(sparseCollision)
-  assert.equal(sparseCollision.children.length, 2)
   assert.deepEqual(
     sparseCollision.children.map(c => [c.key, c.sessionFile]),
     [
       ['1', '/tmp/a.jsonl'],
-      ['2', '/tmp/b.jsonl']
+      ['wf-b', '/tmp/b.jsonl']
+    ]
+  )
+
+  // Adding a result at index 2 must not shift /tmp/b.jsonl off its stable key.
+  const sparseWithIndex2 = extractSubagentRun({
+    details: {
+      mode: 'parallel',
+      results: [
+        { index: 1, agent: 'scout', sessionFile: '/tmp/a.jsonl', exitCode: 0 },
+        { index: 2, agent: 'tester', sessionFile: '/tmp/c.jsonl', exitCode: 0 }
+      ],
+      workflowChildren: {
+        children: [{ childId: 'wf-b', index: 1, agent: 'worker', sessionFile: '/tmp/b.jsonl', state: 'running' }]
+      }
+    }
+  })
+  assert.ok(sparseWithIndex2)
+  assert.deepEqual(
+    sparseWithIndex2.children.map(c => [c.key, c.sessionFile]),
+    [
+      ['1', '/tmp/a.jsonl'],
+      ['2', '/tmp/c.jsonl'],
+      ['wf-b', '/tmp/b.jsonl']
     ]
   )
 })

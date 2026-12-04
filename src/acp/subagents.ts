@@ -1,6 +1,6 @@
 import type { Stream } from '@agentclientprotocol/sdk'
 import { readFileSync } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import {
   ChildSessionTailer,
   buildFallbackTranscriptUpdates,
@@ -41,6 +41,7 @@ export type ChildWorkStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
 export type SubagentChildSnapshot = {
   key: string
+  stableId?: string
   index?: number
   agent?: string
   sessionName?: string
@@ -234,6 +235,7 @@ function mergeChildSnapshot(
   if (!existing) return incoming
   return {
     key: existing.key,
+    stableId: incoming.stableId ?? existing.stableId,
     index: incoming.index ?? existing.index,
     agent: incoming.agent ?? existing.agent,
     sessionName: incoming.sessionName ?? existing.sessionName,
@@ -245,6 +247,12 @@ function mergeChildSnapshot(
     finalOutput: incoming.finalOutput ?? existing.finalOutput,
     error: incoming.error ?? existing.error
   }
+}
+
+function collisionFallbackKey(snapshot: Pick<SubagentChildSnapshot, 'key' | 'stableId' | 'sessionFile'>): string {
+  if (snapshot.stableId) return snapshot.stableId
+  if (snapshot.sessionFile) return `file:${basename(snapshot.sessionFile)}`
+  return `extra:${snapshot.key}`
 }
 
 function formatChildLabels(snapshot: SubagentChildSnapshot): { title?: string; description?: string } {
@@ -271,10 +279,12 @@ function createSnapshotCollector() {
     const byFile = snapshot.sessionFile ? sessionFileToKey.get(snapshot.sessionFile) : undefined
     const byIndex = snapshot.index !== undefined ? indexToKey.get(snapshot.index) : undefined
     let key = byFile ?? (sameSession(byIndex, snapshot.sessionFile) ? byIndex : undefined) ?? preferredKey
-    if (!byFile && !sameSession(key, snapshot.sessionFile)) {
-      let next = byKey.size
-      while (byKey.has(String(next))) next += 1
-      key = String(next)
+    if (!byFile && byKey.has(key) && !sameSession(key, snapshot.sessionFile)) {
+      const base = collisionFallbackKey(snapshot)
+      key = base
+      for (let n = 2; byKey.has(key) && !sameSession(key, snapshot.sessionFile); n += 1) {
+        key = `${base}:${n}`
+      }
     }
     const merged = mergeChildSnapshot(byKey.get(key), { ...snapshot, key })
     byKey.set(key, merged)
@@ -293,6 +303,7 @@ function createSnapshotCollector() {
       const key = String(index)
       upsert(key, {
         key,
+        stableId: nonEmptyString(item.childId) ?? nonEmptyString(item.workflowKey),
         index,
         agent: nonEmptyString(item.agent),
         sessionName: nonEmptyString(item.sessionName),
@@ -331,6 +342,7 @@ export function extractSubagentRun(result: unknown): ExtractedSubagentRun | null
     const progress = asRecord(item.progress)
     collector.upsert(key, {
       key,
+      stableId: nonEmptyString(item.childId) ?? nonEmptyString(item.workflowKey),
       index,
       agent: nonEmptyString(item.agent) ?? nonEmptyString(progress?.agent),
       sessionName: nonEmptyString(item.sessionName) ?? nonEmptyString(progress?.sessionName),
@@ -351,6 +363,7 @@ export function extractSubagentRun(result: unknown): ExtractedSubagentRun | null
     const key = String(index)
     collector.upsert(key, {
       key,
+      stableId: nonEmptyString(item.childId) ?? nonEmptyString(item.workflowKey),
       index,
       agent: nonEmptyString(item.agent),
       sessionName: nonEmptyString(item.sessionName),
@@ -393,6 +406,7 @@ export function readAsyncSubagentStatus(asyncDir: string): AsyncSubagentStatusSn
     const key = String(index)
     collector.upsert(key, {
       key,
+      stableId: nonEmptyString(step.childId) ?? nonEmptyString(step.workflowKey),
       index,
       agent: nonEmptyString(step.agent),
       sessionName: nonEmptyString(step.sessionName),
@@ -665,8 +679,25 @@ export class SubagentTracker {
     snapshot: SubagentChildSnapshot,
     childSessionIds: Set<string>
   ): TrackedSubagent {
-    const childSessionId = makeChildSessionId(toolCallId, snapshot.key)
+    if (snapshot.sessionFile) {
+      for (const id of childSessionIds) {
+        const candidate = this.children.get(id)
+        if (candidate?.sessionFile === snapshot.sessionFile) return candidate
+      }
+    }
+
+    let childSessionId = makeChildSessionId(toolCallId, snapshot.key)
     let child = this.children.get(childSessionId)
+    if (child?.sessionFile && snapshot.sessionFile && child.sessionFile !== snapshot.sessionFile) {
+      const base = collisionFallbackKey(snapshot)
+      childSessionId = makeChildSessionId(toolCallId, base)
+      child = this.children.get(childSessionId)
+      for (let n = 2; child?.sessionFile && child.sessionFile !== snapshot.sessionFile; n += 1) {
+        childSessionId = makeChildSessionId(toolCallId, `${base}:${n}`)
+        child = this.children.get(childSessionId)
+      }
+    }
+
     if (!child) {
       child = {
         childSessionId,
