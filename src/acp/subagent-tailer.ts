@@ -144,7 +144,7 @@ export function translatePiMessageToUpdates(
     const text = normalizePiMessageText(record.content)
     if (text) {
       state.messageSeq = (state.messageSeq ?? 0) + 1
-      const messageId = nonEmptyString(ctx?.messageId) ?? `msg-${state.messageSeq}`
+      const messageId = nonEmptyString(ctx?.messageId) ?? nonEmptyString(record.id) ?? `msg-${state.messageSeq}`
       updates.push(sessionMessage(text, messageId, ctx))
     }
     return updates

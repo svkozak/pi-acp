@@ -433,7 +433,7 @@ test('PiAcpSession: watches async subagent status.json after tool_execution_end 
     proc.emit({ type: 'agent_settled' })
     await turn
 
-    const childSessionId = 'subagent:tc-async:bg-1'
+    const childSessionId = 'subagent:tc-async:0'
     await waitFor(() =>
       hasChildSessionMessage(conn, childSessionId, { text: 'Background job', senderSessionId: 'parent-async' })
     )
@@ -588,13 +588,16 @@ test('PiAcpAgent: loadSession replays completed and active async subagents only 
       assert.ok(doneAnnounce)
       assert.equal(doneAnnounce.title, 'Completed Scout')
       assert.equal(doneAnnounce.state, undefined)
+      assert.ok(
+        hasChildSessionMessage(enabled.conn, 'subagent:tc-done:0', { text: 'Find bug', senderSessionId: 's-load' })
+      )
       assert.ok(hasChildChunk(enabled.conn, 'subagent:tc-done:0', 'agent_message_chunk', 'Bug in x.ts'))
       assert.equal(
-        subagentUpdates(enabled.conn).some(u => u.sessionId === 'subagent:tc-mgmt:should-skip'),
+        subagentUpdates(enabled.conn).some(u => u.sessionId.startsWith('subagent:tc-mgmt:')),
         false
       )
 
-      const liveChildId = 'subagent:tc-live:bg-live'
+      const liveChildId = 'subagent:tc-live:0'
       await waitFor(() =>
         subagentUpdates(enabled.conn, 's-load').some(u => u.sessionId === liveChildId && u.state?.state === 'running')
       )
@@ -726,6 +729,17 @@ test('AgentSideConnection: preserveSubagentsCapabilityStream preserves clientCap
       ?.authMethods
     assert.ok(authMethods?.some(m => Boolean(m._meta?.['terminal-auth'])))
     assert.ok(hasSubagentWireUpdate(enabled.outgoingMessages, 'subagent:tc-wire:0'))
+    assert.ok(
+      enabled.outgoingMessages.some(m => {
+        if (m.method !== 'session/update') return false
+        const params = m.params as { sessionId?: string; update?: Partial<SubagentSessionMessageUpdate> } | undefined
+        return (
+          params?.sessionId === 'subagent:tc-wire:0' &&
+          params.update?.sessionUpdate === 'session_message' &&
+          params.update.senderSessionId === 's-wire'
+        )
+      })
+    )
 
     const spoofed = await runHandshake({ _meta: { __piAcpSubagentsCapability: {} } })
     assert.equal(hasSubagentWireUpdate(spoofed.outgoingMessages), false)
@@ -796,7 +810,7 @@ test('PiAcpSession: failed async launch transitions running children to error id
   }
 })
 
-test('PiAcpSession: correlates progress index with final workflowKey and matches loadSession replay ID', async () => {
+test('PiAcpSession: keeps child IDs consistent across workflowChildren-only progress, final indexed results, and loadSession replay', async () => {
   const originalSpawn = PiRpcProcess.spawn
   const { proc, conn, session } = createTestSession({ sessionId: 'parent-alias', supportsSubagents: true })
   const finalResult = {
@@ -808,9 +822,27 @@ test('PiAcpSession: correlates progress index with final workflowKey and matches
       ]
     }
   }
+  const wfOnlyResult = {
+    content: [{ type: 'text', text: 'Audit ok' }],
+    details: {
+      mode: 'single',
+      results: [
+        {
+          index: 0,
+          workflowKey: 'audit',
+          agent: 'scout',
+          task: 'Audit',
+          sessionFile: '/tmp/audit-child.jsonl',
+          finalOutput: 'Audit ok',
+          exitCode: 0
+        }
+      ]
+    }
+  }
 
   try {
-    const turn = session.prompt('run keyed step')
+    // 1) Progress index -> final workflowKey
+    const turn1 = session.prompt('run keyed step')
     proc.emit({
       type: 'tool_execution_start',
       toolCallId: 'tc-alias',
@@ -834,20 +866,56 @@ test('PiAcpSession: correlates progress index with final workflowKey and matches
       result: finalResult
     })
     proc.emit({ type: 'agent_settled' })
-    await turn
+    await turn1
+
+    // 2) workflowChildren-only initial progress with childId: 'audit' -> final indexed result
+    const turn2 = session.prompt('run workflowChildren step')
+    proc.emit({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-wf-only',
+      toolName: 'subagent',
+      args: { agent: 'scout', task: 'Audit' }
+    })
+    proc.emit({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-wf-only',
+      toolName: 'subagent',
+      partialResult: {
+        content: [{ type: 'text', text: 'auditing...' }],
+        details: {
+          mode: 'single',
+          workflowChildren: {
+            children: [{ childId: 'audit', agent: 'scout', sessionFile: '/tmp/audit-child.jsonl', state: 'running' }]
+          }
+        }
+      }
+    })
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-wf-only',
+      toolName: 'subagent',
+      isError: false,
+      result: wfOnlyResult
+    })
+    proc.emit({ type: 'agent_settled' })
+    await turn2
 
     const liveIds = [...new Set(subagentUpdates(conn, 'parent-alias').map(u => u.sessionId))]
-    assert.deepEqual(liveIds, ['subagent:tc-alias:0'])
-    assert.deepEqual(subagentUpdates(conn, 'parent-alias').at(-1)?.state, { state: 'idle', stopReason: 'end_turn' })
+    assert.deepEqual(liveIds, ['subagent:tc-alias:0', 'subagent:tc-wf-only:0'])
     assert.ok(hasChildChunk(conn, 'subagent:tc-alias:0', 'agent_message_chunk', 'Result A'))
+    assert.ok(hasChildChunk(conn, 'subagent:tc-wf-only:0', 'agent_message_chunk', 'Audit ok'))
 
-    // Replaying the same completed toolResult via loadSession must produce the exact same child session ID.
+    // Replaying both completed toolResults via loadSession must produce the exact same child session IDs.
     ;(PiRpcProcess as unknown as { spawn: unknown }).spawn = makeMockRpc([
       {
         role: 'assistant',
-        content: [{ type: 'toolCall', id: 'tc-alias', name: 'subagent', arguments: { agent: 'scout', task: 'Step A' } }]
+        content: [
+          { type: 'toolCall', id: 'tc-alias', name: 'subagent', arguments: { agent: 'scout', task: 'Step A' } },
+          { type: 'toolCall', id: 'tc-wf-only', name: 'subagent', arguments: { agent: 'scout', task: 'Audit' } }
+        ]
       },
-      { role: 'toolResult', toolCallId: 'tc-alias', toolName: 'subagent', isError: false, ...finalResult }
+      { role: 'toolResult', toolCallId: 'tc-alias', toolName: 'subagent', isError: false, ...finalResult },
+      { role: 'toolResult', toolCallId: 'tc-wf-only', toolName: 'subagent', isError: false, ...wfOnlyResult }
     ])
     const replayConn = new FakeAgentSideConnection()
     const agent = new PiAcpAgent(asAgentConn(replayConn))
@@ -1084,7 +1152,7 @@ test('PiAcpAgent: loadSession does not duplicate fallback chunks for already-com
 
       const doneMessages = conn.updates.filter(
         u =>
-          u.sessionId === 'subagent:tc-mix:done-step' &&
+          u.sessionId === 'subagent:tc-mix:0' &&
           (u.update as { sessionUpdate?: string }).sessionUpdate === 'session_message'
       )
       assert.equal(doneMessages.length, 1)

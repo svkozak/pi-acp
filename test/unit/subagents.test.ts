@@ -126,9 +126,9 @@ test('readAsyncSubagentStatus reads steps, workflowChildren, and single-child fa
     assert.ok(snapshot)
     assert.equal(snapshot.active, true)
     assert.equal(snapshot.children.length, 2)
-    assert.equal(snapshot.children[0].key, 'step-1')
+    assert.equal(snapshot.children[0].key, '0')
     assert.equal(snapshot.children[0].cwd, '/tmp/worktree-1')
-    assert.equal(snapshot.children[1].key, 'wf-2')
+    assert.equal(snapshot.children[1].key, '1')
     assert.equal(snapshot.children[1].status, 'completed')
 
     writeFileSync(

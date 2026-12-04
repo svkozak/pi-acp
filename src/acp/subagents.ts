@@ -67,7 +67,6 @@ export type AsyncSubagentStatusSnapshot = {
 
 export type ResumableChildState = {
   childSessionId: string
-  index?: number
   title?: string
   description?: string
   cwd?: string
@@ -262,15 +261,23 @@ function createSnapshotCollector() {
   const sessionFileToKey = new Map<string, string>()
   const indexToKey = new Map<number, string>()
 
+  const sameSession = (existingKey: string | undefined, sessionFile: string | undefined): boolean => {
+    if (!existingKey) return false
+    const existingFile = byKey.get(existingKey)?.sessionFile
+    return !sessionFile || !existingFile || existingFile === sessionFile
+  }
+
   const upsert = (preferredKey: string, snapshot: SubagentChildSnapshot): string => {
-    const key =
-      (snapshot.sessionFile ? sessionFileToKey.get(snapshot.sessionFile) : undefined) ??
-      (snapshot.index !== undefined ? indexToKey.get(snapshot.index) : undefined) ??
-      preferredKey
+    const byFile = snapshot.sessionFile ? sessionFileToKey.get(snapshot.sessionFile) : undefined
+    const byIndex = snapshot.index !== undefined ? indexToKey.get(snapshot.index) : undefined
+    let key = byFile ?? (sameSession(byIndex, snapshot.sessionFile) ? byIndex : undefined) ?? preferredKey
+    if (!byFile && !sameSession(key, snapshot.sessionFile)) {
+      key = String(byKey.size)
+    }
     const merged = mergeChildSnapshot(byKey.get(key), { ...snapshot, key })
     byKey.set(key, merged)
     if (merged.sessionFile) sessionFileToKey.set(merged.sessionFile, key)
-    if (merged.index !== undefined) indexToKey.set(merged.index, key)
+    if (merged.index !== undefined && !indexToKey.has(merged.index)) indexToKey.set(merged.index, key)
     return key
   }
 
@@ -280,10 +287,11 @@ function createSnapshotCollector() {
     for (let i = 0; i < rawChildren.length; i += 1) {
       const item = asRecord(rawChildren[i])
       if (!item) continue
-      const key = nonEmptyString(item.childId) ?? String(i)
+      const index = finiteNumber(item.index) ?? i
+      const key = String(index)
       upsert(key, {
         key,
-        index: finiteNumber(item.index),
+        index,
         agent: nonEmptyString(item.agent),
         sessionName: nonEmptyString(item.sessionName),
         sessionFile: absolutePathString(item.sessionFile),
@@ -315,8 +323,8 @@ export function extractSubagentRun(result: unknown): ExtractedSubagentRun | null
     const item = asRecord(rawResults[i])
     if (!item) continue
     const index = finiteNumber(item.index) ?? i
-    // Key by index (present on both early progress rows and final results) so
-    // live tracking and session/load replay derive the exact same child sessionId.
+    // Use canonical String(index) across results, progress, workflowChildren,
+    // and async status so live tracking and session/load replay share one ID.
     const key = String(index)
     const progress = asRecord(item.progress)
     collector.upsert(key, {
@@ -380,7 +388,7 @@ export function readAsyncSubagentStatus(asyncDir: string): AsyncSubagentStatusSn
     const step = asRecord(rawSteps[i])
     if (!step) continue
     const index = finiteNumber(step.index) ?? i
-    const key = nonEmptyString(step.childId) ?? nonEmptyString(step.workflowKey) ?? String(index)
+    const key = String(index)
     collector.upsert(key, {
       key,
       index,
@@ -457,18 +465,15 @@ type TrackedSubagent = ChildMetadata & {
   fallbackEmitted: boolean
 }
 
-type ChildGroup = {
-  childSessionIds: Set<string>
-  indexToChildId: Map<number, string>
-}
-
-type ActiveToolCallState = ChildGroup & {
+type ActiveToolCallState = {
   allowLaunch: boolean
+  childSessionIds: Set<string>
 }
 
-type AsyncWatcherState = ChildGroup & {
+type AsyncWatcherState = {
   toolCallId: string
   asyncDir: string
+  childSessionIds: Set<string>
   consecutiveErrors: number
 }
 
@@ -510,8 +515,7 @@ export class SubagentTracker {
     this.parentCancelled = false
     this.activeToolCalls.set(toolCallId, {
       allowLaunch: isSubagentLaunchArgs(args),
-      childSessionIds: new Set<string>(),
-      indexToChildId: new Map<number, string>()
+      childSessionIds: new Set<string>()
     })
   }
 
@@ -523,7 +527,7 @@ export class SubagentTracker {
     const run = extractSubagentRun(partialResult)
     if (!run) return
 
-    this.syncSnapshots(toolCallId, run.children, active, {
+    this.syncSnapshots(toolCallId, run.children, active.childSessionIds, {
       keepRunning: true,
       stopReason: 'end_turn',
       allowFallback: false
@@ -541,7 +545,7 @@ export class SubagentTracker {
     const watchingAsync = !isError && Boolean(run?.asyncDir)
     const stopReason: SubagentStopReason = this.parentCancelled ? 'cancelled' : isError ? 'error' : 'end_turn'
     const seen = run
-      ? this.syncSnapshots(toolCallId, run.children, active, {
+      ? this.syncSnapshots(toolCallId, run.children, active.childSessionIds, {
           keepRunning: watchingAsync,
           stopReason,
           allowFallback: true
@@ -549,7 +553,7 @@ export class SubagentTracker {
       : new Set<string>()
 
     if (watchingAsync && run?.asyncDir) {
-      this.watchAsyncRun(toolCallId, run.asyncDir, active)
+      this.watchAsyncRun(toolCallId, run.asyncDir, active.childSessionIds)
     } else {
       this.finalizeActiveChildren(active.childSessionIds, seen, stopReason)
     }
@@ -565,13 +569,9 @@ export class SubagentTracker {
     if (this.disposed || runs.length === 0) return
 
     for (const run of runs) {
-      const group: ChildGroup = {
-        childSessionIds: new Set<string>(),
-        indexToChildId: new Map<number, string>()
-      }
+      const childSessionIds = new Set<string>()
       for (const restored of run.children) {
-        group.childSessionIds.add(restored.childSessionId)
-        if (restored.index !== undefined) group.indexToChildId.set(restored.index, restored.childSessionId)
+        childSessionIds.add(restored.childSessionId)
         const child: TrackedSubagent = {
           childSessionId: restored.childSessionId,
           announced: true,
@@ -588,7 +588,7 @@ export class SubagentTracker {
           this.publishState(child, { state: 'running' })
         }
       }
-      this.watchAsyncRun(run.toolCallId, run.asyncDir, group)
+      this.watchAsyncRun(run.toolCallId, run.asyncDir, childSessionIds)
     }
 
     this.syncPollTimer()
@@ -613,13 +613,12 @@ export class SubagentTracker {
     return false
   }
 
-  private watchAsyncRun(toolCallId: string, asyncDir: string, group: ChildGroup): void {
+  private watchAsyncRun(toolCallId: string, asyncDir: string, childSessionIds: Set<string>): void {
     if (this.asyncWatchers.has(asyncDir)) return
     const watcher: AsyncWatcherState = {
       toolCallId,
       asyncDir,
-      childSessionIds: new Set(group.childSessionIds),
-      indexToChildId: new Map(group.indexToChildId),
+      childSessionIds: new Set(childSessionIds),
       consecutiveErrors: 0
     }
     this.asyncWatchers.set(asyncDir, watcher)
@@ -629,7 +628,7 @@ export class SubagentTracker {
   private syncSnapshots(
     toolCallId: string,
     snapshots: SubagentChildSnapshot[],
-    group: ChildGroup,
+    childSessionIds: Set<string>,
     opts: { keepRunning: boolean; stopReason: SubagentStopReason; allowFallback: boolean }
   ): Set<string> {
     const seen = new Set<string>()
@@ -638,7 +637,7 @@ export class SubagentTracker {
         !opts.keepRunning &&
         (snapshot.status === 'running' || (opts.stopReason === 'cancelled' && snapshot.status === 'failed'))
       const adjusted = overrideStatus ? { ...snapshot, status: stopReasonToStatus(opts.stopReason) } : snapshot
-      const child = this.upsertChild(toolCallId, adjusted, group)
+      const child = this.upsertChild(toolCallId, adjusted, childSessionIds)
       seen.add(child.childSessionId)
       this.syncChild(child, adjusted, { final: adjusted.status !== 'running', allowFallback: opts.allowFallback })
     }
@@ -659,38 +658,24 @@ export class SubagentTracker {
     }
   }
 
-  private upsertChild(toolCallId: string, snapshot: SubagentChildSnapshot, group: ChildGroup): TrackedSubagent {
-    const preferredId = makeChildSessionId(toolCallId, snapshot.key)
-    let existing = this.children.get(preferredId)
-
-    // Correlate by sessionFile or launch-local index when a child's key changes
-    // between an early numeric progress index and a named workflow key/childId.
-    if (!existing && snapshot.sessionFile) {
-      for (const id of group.childSessionIds) {
-        const candidate = this.children.get(id)
-        if (candidate?.sessionFile === snapshot.sessionFile) {
-          existing = candidate
-          break
-        }
+  private upsertChild(
+    toolCallId: string,
+    snapshot: SubagentChildSnapshot,
+    childSessionIds: Set<string>
+  ): TrackedSubagent {
+    const childSessionId = makeChildSessionId(toolCallId, snapshot.key)
+    let child = this.children.get(childSessionId)
+    if (!child) {
+      child = {
+        childSessionId,
+        announced: false,
+        active: snapshot.status === 'running',
+        sessionFile: snapshot.sessionFile,
+        fallbackEmitted: false
       }
+      this.children.set(childSessionId, child)
     }
-
-    if (!existing && snapshot.index !== undefined) {
-      const aliasedId = group.indexToChildId.get(snapshot.index)
-      if (aliasedId) existing = this.children.get(aliasedId)
-    }
-
-    const child: TrackedSubagent = existing ?? {
-      childSessionId: preferredId,
-      announced: false,
-      active: snapshot.status === 'running',
-      sessionFile: snapshot.sessionFile,
-      fallbackEmitted: false
-    }
-
-    if (!existing) this.children.set(preferredId, child)
-    group.childSessionIds.add(child.childSessionId)
-    if (snapshot.index !== undefined) group.indexToChildId.set(snapshot.index, child.childSessionId)
+    childSessionIds.add(childSessionId)
     return child
   }
 
@@ -815,7 +800,7 @@ export class SubagentTracker {
 
     watcher.consecutiveErrors = 0
     const stopReason = status.stopReason ?? 'end_turn'
-    const seen = this.syncSnapshots(watcher.toolCallId, status.children, watcher, {
+    const seen = this.syncSnapshots(watcher.toolCallId, status.children, watcher.childSessionIds, {
       keepRunning: status.active,
       stopReason,
       allowFallback: true
@@ -943,7 +928,6 @@ export async function replaySubagentToolResult(opts: {
 
     resumableChildren.push({
       childSessionId,
-      index: snapshot.index,
       title: meta.title,
       description: meta.description,
       cwd: meta.cwd,

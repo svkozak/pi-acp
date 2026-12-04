@@ -249,6 +249,8 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
+    // Over stdio, src/index.ts wraps the stream with preserveSubagentsCapabilityStream so
+    // clientCapabilities.subagents survives SDK initialize validation before this check.
     this.supportsSubagents = clientSupportsSubagents((params as { clientCapabilities?: unknown }).clientCapabilities)
 
     return {
