@@ -26,6 +26,7 @@ import {
 import { getAuthMethods } from './auth.js'
 import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
+import { clientSupportsSubagents, isSubagentTool } from './subagents.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
@@ -131,6 +132,7 @@ export class PiAcpAgent implements ACPAgent {
 
   // Remember recent session cwd and use it as the default filter.
   private lastSessionCwd: string | null = null
+  private supportsSubagents = false
 
   constructor(conn: AgentSideConnection, _config?: unknown) {
     this.conn = conn
@@ -215,7 +217,8 @@ export class PiAcpAgent implements ACPAgent {
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
         proc,
-        fileCommands
+        fileCommands,
+        supportsSubagents: this.supportsSubagents
       })
 
       this.lastSessionCwd = cwd
@@ -240,6 +243,7 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
+    this.supportsSubagents = clientSupportsSubagents(params.clientCapabilities)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -287,7 +291,8 @@ export class PiAcpAgent implements ACPAgent {
       mcpServers: params.mcpServers,
       conn: this.conn,
       fileCommands,
-      piCommand: process.env.PI_ACP_PI_COMMAND
+      piCommand: process.env.PI_ACP_PI_COMMAND,
+      supportsSubagents: this.supportsSubagents
     })
 
     // Fetch state + models once (parallel) to reduce startup latency.
@@ -976,6 +981,7 @@ export class PiAcpAgent implements ACPAgent {
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
+    const subagentArgs = new Map<string, unknown>()
 
     for (const m of messages) {
       const role = String(m?.role ?? '')
@@ -994,6 +1000,12 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (role === 'assistant') {
+        for (const block of Array.isArray(m?.content) ? m.content : []) {
+          if (block?.type === 'toolCall' && isSubagentTool(String(block.name))) {
+            subagentArgs.set(String(block.id), block.arguments)
+          }
+        }
+
         const text = normalizePiAssistantText(m?.content)
         if (text) {
           await this.conn.sessionUpdate({
@@ -1067,6 +1079,10 @@ export class PiAcpAgent implements ACPAgent {
             rawOutput: m
           }
         })
+
+        if (isSubagentTool(toolName)) {
+          await session.replaySubagentCall(toolCallId, subagentArgs.get(toolCallId), m)
+        }
       }
     }
 
@@ -1084,6 +1100,8 @@ export class PiAcpAgent implements ACPAgent {
     // Advertise slash commands after the response so the client knows the session exists.
     setTimeout(() => {
       void (async () => {
+        session.resumeSubagents()
+
         await session.publishContextUsage()
 
         try {
