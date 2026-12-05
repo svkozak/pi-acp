@@ -206,6 +206,7 @@ Project layout:
 - Assistant streaming is currently sent as `agent_message_chunk` (no separate thought stream).
 - Queue is implemented client-side and should work like pi's `one-at-a-time`
 - Subagents that a workflow leaves running in the background after it returns, or that are detached from their run, are reported with `unknown` state and are no longer followed.
+- Background subagents that keep no pi session file (for example external CLI runners) show their task and state, but not their output. Their result still reaches the parent session as usual.
 - ~~ACP clients don't yet suport session history, but ACP sessions from `pi-acp` can be `/resume`d in pi directly~~
 
 ## License
