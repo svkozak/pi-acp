@@ -35,7 +35,7 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 export function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+  return typeof value === 'string' && value.trim() ? value : undefined
 }
 
 export function absolutePathString(value: unknown): string | undefined {
@@ -189,6 +189,7 @@ export class ChildSessionTailer {
   private readonly fallbackCwd: string
   private readonly maxLineBytes: number
   private readonly transcript: ChildTranscript
+  private createdAt: string | undefined
   private offset = 0
   private line: Buffer[] = []
   private lineBytes = 0
@@ -267,14 +268,18 @@ export class ChildSessionTailer {
 
     if (entry?.type === 'session') {
       this.cwd = absolutePathString(entry.cwd) ?? this.cwd
-    } else if (entry?.type === 'session_info') {
+      this.createdAt = nonEmptyString(entry.timestamp)
+      return
+    }
+    // A forked child's file starts with a copy of its parent's history, which predates the file's
+    // own header (both carry ISO timestamps). That history is the parent's, not the child's.
+    if (this.createdAt && typeof entry?.timestamp === 'string' && entry.timestamp < this.createdAt) return
+
+    if (entry?.type === 'session_info') {
       this.title = nonEmptyString(entry.name) ?? this.title
     } else if (entry?.type === 'message') {
-      const translated = this.transcript.translate(
-        entry.message,
-        this.cwd ?? this.fallbackCwd,
-        nonEmptyString(entry.id)
-      )
+      const cwd = this.cwd ?? this.fallbackCwd
+      const translated = this.transcript.translate(entry.message, cwd, nonEmptyString(entry.id))
       this.hasMessages ||= translated.length > 0
       updates.push(...translated)
     }

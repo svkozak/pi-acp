@@ -281,9 +281,9 @@ test('ChildTranscript maps bash tool calls and results to terminal metadata', ()
 })
 
 test('fallbackTranscript prefers recorded messages over the task and final output', () => {
-  assert.deepEqual(fallbackTranscript({ task: 'Find bug', finalOutput: 'In x.ts' }, '/tmp'), [
+  assert.deepEqual(fallbackTranscript({ task: 'Find bug', finalOutput: '    indented\n' }, '/tmp'), [
     { sessionUpdate: 'session_message', messageId: 'msg-1', content: [{ type: 'text', text: 'Find bug' }] },
-    agentText('In x.ts')
+    agentText('    indented\n')
   ])
   assert.deepEqual(fallbackTranscript({ task: 'Find bug', error: 'Timed out' }, '/tmp').at(-1), agentText('Timed out'))
   assert.deepEqual(
@@ -365,6 +365,33 @@ test(
 
     writeFileSync(file, jsonl(assistantEntry('after truncation')))
     assert.deepEqual(tailer.read(), [agentText('after truncation')])
+  })
+)
+
+test(
+  'ChildSessionTailer leaves out the parent history a forked child starts with',
+  withTempDir(dir => {
+    const file = join(dir, 'fork.jsonl')
+    const at = (seconds: number) => `2026-01-01T00:00:${String(seconds).padStart(2, '0')}.000Z`
+    writeFileSync(
+      file,
+      jsonl(
+        { type: 'session', timestamp: at(30), cwd: '/tmp/project' },
+        { type: 'session_info', timestamp: at(10), name: 'Parent session' },
+        { ...userEntry('What the human asked the parent', 'p1'), timestamp: at(11) },
+        { ...assistantEntry('What the parent answered'), timestamp: at(12) },
+        { type: 'session_info', timestamp: at(31), name: 'Forked child' },
+        { ...userEntry('Delegated task', 'c1'), timestamp: at(32) },
+        { ...assistantEntry('Child answer'), timestamp: at(33) }
+      )
+    )
+
+    const tailer = new ChildSessionTailer(file, { cwd: '/tmp' })
+    assert.deepEqual(tailer.read(), [
+      { sessionUpdate: 'session_message', messageId: 'c1', content: [{ type: 'text', text: 'Delegated task' }] },
+      agentText('Child answer')
+    ])
+    assert.equal(tailer.title, 'Forked child')
   })
 )
 
@@ -508,8 +535,16 @@ test('SubagentTracker reports children of a cancelled or failed tool call accord
     { details: { mode: 'parallel', results: [{ index: 0, agent: 'worker', exitCode: 143, error: 'aborted' }] } },
     true
   )
-  assert.deepEqual(child('subagent:tc-cancel:0').at(-1), idle('cancelled'))
-  assert.deepEqual(child('subagent:tc-cancel:1').at(-1), idle('cancelled'))
+  assert.deepEqual(child('subagent:tc-cancel:0').slice(1), [
+    taskMessage('subagent:tc-cancel:0', 'Task 0'),
+    agentText('aborted'),
+    idle('cancelled')
+  ])
+  // A child the final result leaves out still gets the task it was known to have.
+  assert.deepEqual(child('subagent:tc-cancel:1').slice(1), [
+    taskMessage('subagent:tc-cancel:1', 'Task 1'),
+    idle('cancelled')
+  ])
 
   tracker.onToolStart('tc-fail', 'subagent', {})
   tracker.onToolUpdate('tc-fail', { details: { mode: 'single', progress: [running(0)] } })

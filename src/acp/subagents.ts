@@ -326,27 +326,15 @@ export class SubagentTracker {
       const overridden = snapshot.status === 'running' || (outcome === 'cancelled' && snapshot.status === 'error')
       const status = outcome && overridden ? outcome : snapshot.status
 
-      if (status === 'running') {
-        this.tail(child, false, status)
-        continue
-      }
-
-      this.tail(child, true)
-      if (!child.tailer?.hasMessages) {
-        // A partial result has no output yet for a child that left no transcript; the final one does.
-        if (partial) continue
-        this.sendFallback(child)
-      }
-      this.announce(child, status)
+      if (status === 'running') this.tail(child, false, status)
+      else this.finish(child, status, partial)
     }
   }
 
   private settle(run: Run, snapshots: SubagentChildSnapshot[], outcome: SettledStatus): void {
     this.sync(run, snapshots, { outcome })
     for (const child of run.children.values()) {
-      if (child.status !== undefined && child.status !== 'running') continue
-      this.tail(child, true)
-      this.announce(child, outcome)
+      if (child.status === undefined || child.status === 'running') this.finish(child, outcome)
     }
     this.runs.delete(run.toolCallId)
   }
@@ -400,6 +388,16 @@ export class SubagentTracker {
     const updates = child.tailer?.read(final) ?? []
     this.announce(child, status)
     for (const update of updates) this.publish(child.sessionId, update)
+  }
+
+  private finish(child: Child, status: SettledStatus, partial = false): void {
+    this.tail(child, true)
+    if (!child.tailer?.hasMessages) {
+      // A partial result has no output yet for a child that left no transcript; the final one does.
+      if (partial) return
+      this.sendFallback(child)
+    }
+    this.announce(child, status)
   }
 
   private sendFallback(child: Child): void {
