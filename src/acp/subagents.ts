@@ -94,7 +94,6 @@ function toStatus(raw: unknown): ChildStatus | undefined {
       return 'running'
     case 'complete':
     case 'completed':
-    case 'detached':
       return 'end_turn'
     case 'stopped':
     case 'paused':
@@ -103,6 +102,9 @@ function toStatus(raw: unknown): ChildStatus | undefined {
     case 'rejected':
     case 'partial':
       return 'error'
+    // Detached from its run and left to finish on its own, where it is no longer followed.
+    case 'detached':
+      return 'unknown'
     default:
       return undefined
   }
@@ -110,6 +112,7 @@ function toStatus(raw: unknown): ChildStatus | undefined {
 
 function resultStatus(result: Record<string, unknown>): ChildStatus {
   if (result.stopped === true || result.interrupted === true) return 'cancelled'
+  if (result.detached === true) return 'unknown'
   const reported = toStatus(asRecord(result.progress)?.status)
   if (reported) return reported
   const failed = (typeof result.exitCode === 'number' && result.exitCode !== 0) || nonEmptyString(result.error)
@@ -163,6 +166,21 @@ function addChildren(
   })
 }
 
+// A workflow can return while children it launched in the background keep running. Its inventory
+// is complete by then, and nothing in it says where such a child's own run reports its status, so
+// the child can no longer be followed.
+function addWorkflowChildren(
+  children: Map<string, SubagentChildSnapshot>,
+  workflowChildren: unknown,
+  fallback: ChildStatus
+): void {
+  const inventory = asRecord(workflowChildren)
+  addChildren(children, inventory?.children, row => {
+    const status = toStatus(row.state) ?? fallback
+    return status === 'running' && inventory?.inventoryComplete === true ? 'unknown' : status
+  })
+}
+
 /** Reads the children of a run from a `subagent` tool result, partial or final. */
 export function extractSubagentRun(
   result: unknown
@@ -173,7 +191,7 @@ export function extractSubagentRun(
   const children = new Map<string, SubagentChildSnapshot>()
   addChildren(children, details.progress, row => toStatus(row.status) ?? 'running')
   addChildren(children, details.results, resultStatus)
-  addChildren(children, asRecord(details.workflowChildren)?.children, row => toStatus(row.state) ?? 'running')
+  addWorkflowChildren(children, details.workflowChildren, 'running')
   return { asyncDir: absolutePathString(details.asyncDir), children: [...children.values()] }
 }
 
@@ -192,7 +210,7 @@ export function readAsyncSubagentStatus(
   const status = toStatus(run.state ?? 'running') ?? 'end_turn'
   const children = new Map<string, SubagentChildSnapshot>()
   addChildren(children, run.steps, row => toStatus(row.status) ?? status)
-  addChildren(children, asRecord(run.workflowChildren)?.children, row => toStatus(row.state) ?? status)
+  addWorkflowChildren(children, run.workflowChildren, status)
   return { status, children: [...children.values()] }
 }
 

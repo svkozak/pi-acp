@@ -173,6 +173,24 @@ test('extractSubagentRun keys workflow children by workflow key, whatever index 
   )
 })
 
+test('extractSubagentRun reports children that outlive their run as unknown', () => {
+  const workflowChildren = (inventoryComplete: boolean) => ({
+    inventoryComplete,
+    children: [
+      { childId: 'sync', state: 'completed' },
+      { childId: 'background', state: 'running' },
+      { childId: 'detached', state: 'detached' }
+    ]
+  })
+  const statuses = (inventoryComplete: boolean) =>
+    extractSubagentRun({
+      details: { mode: 'workflow', results: [], workflowChildren: workflowChildren(inventoryComplete) }
+    })?.children.map(child => child.status)
+
+  assert.deepEqual(statuses(false), ['end_turn', 'running', 'unknown'])
+  assert.deepEqual(statuses(true), ['end_turn', 'unknown', 'unknown'])
+})
+
 test('extractSubagentRun reports stopped or interrupted results as cancelled, not failed', () => {
   const run = extractSubagentRun({
     details: {
@@ -522,6 +540,37 @@ test(
     tracker.dispose()
   })
 )
+
+test('SubagentTracker does not report a child as finished when its workflow returns without it', () => {
+  const { tracker, child } = createTracker()
+  const workflowChildren = (inventoryComplete: boolean, syncState: string) => ({
+    inventoryComplete,
+    children: [
+      { childId: 'sync', agent: 'scout', state: syncState },
+      { childId: 'background', agent: 'worker', state: 'running' }
+    ]
+  })
+
+  tracker.onToolStart('tc', 'subagent', { workflow: 'dispatch' })
+  tracker.onToolUpdate('tc', {
+    details: { mode: 'workflow', results: [], workflowChildren: workflowChildren(false, 'running') }
+  })
+  tracker.onToolEnd(
+    'tc',
+    {
+      details: {
+        mode: 'workflow',
+        results: [{ index: 0, workflowKey: 'sync', agent: 'scout', finalOutput: 'Done', exitCode: 0 }],
+        workflowChildren: workflowChildren(true, 'completed')
+      }
+    },
+    false
+  )
+
+  assert.deepEqual(child('subagent:tc:sync').at(-1), idle('end_turn'))
+  assert.deepEqual(child('subagent:tc:background'), [{ title: 'worker', ...RUNNING }, { state: { state: 'unknown' } }])
+  tracker.dispose()
+})
 
 test('SubagentTracker reports children of a cancelled or failed tool call accordingly', () => {
   const { tracker, child } = createTracker()
