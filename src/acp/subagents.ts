@@ -327,7 +327,13 @@ export class SubagentTracker {
     this.schedule()
   }
 
+  /** Stops following every run. Children that are still working keep going, unobserved. */
   dispose(): void {
+    for (const run of this.runs.values()) {
+      for (const child of run.children.values()) {
+        if (child.status === 'running') this.announce(child, 'unknown')
+      }
+    }
     this.disposed = true
     this.runs.clear()
     this.schedule()

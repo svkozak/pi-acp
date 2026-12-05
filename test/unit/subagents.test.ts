@@ -575,6 +575,20 @@ test('SubagentTracker does not report a child as finished when its workflow retu
   tracker.dispose()
 })
 
+test('SubagentTracker reports running children as unknown once it stops following them', () => {
+  const { tracker, child } = createTracker()
+  tracker.onToolStart('tc', 'subagent', { agent: 'worker', task: 'Job' })
+  tracker.onToolUpdate('tc', {
+    details: { mode: 'single', progress: [{ index: 0, agent: 'worker', task: 'Job', status: 'running' }] }
+  })
+  tracker.dispose()
+
+  assert.deepEqual(child('subagent:parent:tc:0'), [
+    { title: 'Job', description: 'worker', ...RUNNING },
+    { state: { state: 'unknown' } }
+  ])
+})
+
 test('SubagentTracker reports children of a cancelled or failed tool call accordingly', () => {
   const { tracker, child } = createTracker()
   const running = (index: number) => ({ index, agent: 'worker', task: `Task ${index}`, status: 'running' })
