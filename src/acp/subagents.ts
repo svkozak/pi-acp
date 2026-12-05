@@ -378,7 +378,8 @@ export class SubagentTracker {
       mergeDefined(child.info, snapshot)
     } else {
       child = {
-        sessionId: `subagent:${run.toolCallId}:${snapshot.key}`,
+        // Session IDs are unique per connection, and a forked parent session repeats its tool call IDs.
+        sessionId: `subagent:${this.parentSessionId}:${run.toolCallId}:${snapshot.key}`,
         info: { ...snapshot },
         announced: false,
         sent: {},

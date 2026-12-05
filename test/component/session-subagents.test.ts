@@ -115,7 +115,7 @@ test('PiAcpSession: sends no subagent updates unless the client supports them', 
 test('PiAcpSession: announces a subagent, streams its transcript, and reports cancellation', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-acp-subagent-'))
   const childFile = join(dir, 'child.jsonl')
-  const childId = 'subagent:tc:0'
+  const childId = 'subagent:parent:tc:0'
   const { proc, conn, session } = createTestSession('parent', true)
 
   try {
@@ -252,8 +252,8 @@ test('PiAcpAgent: session/load replays subagents in place and resumes background
     const { agent, conn } = await load({ subagents: {} })
     try {
       const replayed = [...sent(conn)]
-      const doneId = 'subagent:tc-done:0'
-      const liveId = 'subagent:tc-live:0'
+      const doneId = 'subagent:s-load:tc-done:0'
+      const liveId = 'subagent:s-load:tc-live:0'
 
       assert.deepEqual(childUpdates(replayed, doneId), [
         { sessionUpdate: 'subagent_update', sessionId: doneId, title: 'Completed Scout', description: 'scout' },
@@ -369,7 +369,7 @@ test('stdio: the subagents capability survives SDK validation of initialize', as
       message =>
         message.method === 'session/update' &&
         message.params.update.sessionUpdate === 'subagent_update' &&
-        message.params.update.sessionId === 'subagent:tc:0'
+        message.params.update.sessionId === 'subagent:s-wire:tc:0'
     )
 
   try {

@@ -469,7 +469,7 @@ test('SubagentTracker gives children without a session file a transcript from th
       ]
     }
   })
-  assert.deepEqual(child('subagent:tc:0'), [{ title: 'Step A', description: 'scout', ...RUNNING }])
+  assert.deepEqual(child('subagent:parent:tc:0'), [{ title: 'Step A', description: 'scout', ...RUNNING }])
 
   tracker.onToolEnd(
     'tc',
@@ -484,15 +484,15 @@ test('SubagentTracker gives children without a session file a transcript from th
     },
     false
   )
-  assert.deepEqual(child('subagent:tc:0'), [
+  assert.deepEqual(child('subagent:parent:tc:0'), [
     { title: 'Step A', description: 'scout', ...RUNNING },
-    taskMessage('subagent:tc:0', 'Step A'),
+    taskMessage('subagent:parent:tc:0', 'Step A'),
     agentText('Result A'),
     idle('end_turn')
   ])
-  assert.deepEqual(child('subagent:tc:1'), [
+  assert.deepEqual(child('subagent:parent:tc:1'), [
     { title: 'Step B', description: 'worker', ...RUNNING },
-    taskMessage('subagent:tc:1', 'Step B'),
+    taskMessage('subagent:parent:tc:1', 'Step B'),
     agentText('Out of budget'),
     idle('error')
   ])
@@ -504,7 +504,7 @@ test(
   withTempDir(async dir => {
     const file = join(dir, 'child.jsonl')
     const { tracker, child } = createTracker()
-    const childId = 'subagent:tc:0'
+    const childId = 'subagent:parent:tc:0'
     const progress = { index: 0, agent: 'scout', task: 'Audit login', sessionFile: file, status: 'running' }
 
     tracker.onToolStart('tc', 'subagent', { agent: 'scout', task: 'Audit login' })
@@ -567,8 +567,11 @@ test('SubagentTracker does not report a child as finished when its workflow retu
     false
   )
 
-  assert.deepEqual(child('subagent:tc:sync').at(-1), idle('end_turn'))
-  assert.deepEqual(child('subagent:tc:background'), [{ title: 'worker', ...RUNNING }, { state: { state: 'unknown' } }])
+  assert.deepEqual(child('subagent:parent:tc:sync').at(-1), idle('end_turn'))
+  assert.deepEqual(child('subagent:parent:tc:background'), [
+    { title: 'worker', ...RUNNING },
+    { state: { state: 'unknown' } }
+  ])
   tracker.dispose()
 })
 
@@ -584,21 +587,21 @@ test('SubagentTracker reports children of a cancelled or failed tool call accord
     { details: { mode: 'parallel', results: [{ index: 0, agent: 'worker', exitCode: 143, error: 'aborted' }] } },
     true
   )
-  assert.deepEqual(child('subagent:tc-cancel:0').slice(1), [
-    taskMessage('subagent:tc-cancel:0', 'Task 0'),
+  assert.deepEqual(child('subagent:parent:tc-cancel:0').slice(1), [
+    taskMessage('subagent:parent:tc-cancel:0', 'Task 0'),
     agentText('aborted'),
     idle('cancelled')
   ])
   // A child the final result leaves out still gets the task it was known to have.
-  assert.deepEqual(child('subagent:tc-cancel:1').slice(1), [
-    taskMessage('subagent:tc-cancel:1', 'Task 1'),
+  assert.deepEqual(child('subagent:parent:tc-cancel:1').slice(1), [
+    taskMessage('subagent:parent:tc-cancel:1', 'Task 1'),
     idle('cancelled')
   ])
 
   tracker.onToolStart('tc-fail', 'subagent', {})
   tracker.onToolUpdate('tc-fail', { details: { mode: 'single', progress: [running(0)] } })
   tracker.onToolEnd('tc-fail', { content: [{ type: 'text', text: 'crashed' }] }, true)
-  assert.deepEqual(child('subagent:tc-fail:0').at(-1), idle('error'))
+  assert.deepEqual(child('subagent:parent:tc-fail:0').at(-1), idle('error'))
   tracker.dispose()
 })
 
@@ -607,7 +610,7 @@ test(
   withTempDir(async dir => {
     const file = join(dir, 'child.jsonl')
     const { tracker, child } = createTracker()
-    const childId = 'subagent:tc:0'
+    const childId = 'subagent:parent:tc:0'
     const step = { agent: 'worker', sessionName: 'Background job', sessionFile: file }
     const writeStatus = (state: string, status: string) =>
       writeFileSync(join(dir, 'status.json'), JSON.stringify({ state, steps: [{ ...step, status }] }))
@@ -641,7 +644,7 @@ test(
       details: { mode: 'single', progress: [{ index: 0, agent: 'worker', task: 'Job', status: 'running' }] }
     })
     tracker.onToolEnd('tc', { details: { mode: 'single', asyncDir: dir, results: [] } }, true)
-    assert.deepEqual(child('subagent:tc:0').at(-1), idle('error'))
+    assert.deepEqual(child('subagent:parent:tc:0').at(-1), idle('error'))
 
     const count = published.length
     await new Promise(resolve => setTimeout(resolve, 30))
@@ -660,8 +663,8 @@ test(
     tracker.onToolEnd('tc', { details: { mode: 'single', asyncDir: dir, results: [] } }, false)
     rmSync(join(dir, 'status.json'))
 
-    await waitFor(() => child('subagent:tc:0').length === 2)
-    assert.deepEqual(child('subagent:tc:0'), [RUNNING, { state: { state: 'unknown' } }])
+    await waitFor(() => child('subagent:parent:tc:0').length === 2)
+    assert.deepEqual(child('subagent:parent:tc:0'), [RUNNING, { state: { state: 'unknown' } }])
     tracker.dispose()
   })
 )
@@ -699,9 +702,9 @@ test(
       details: { mode: 'workflow', results: [], workflowChildren: workflowChildren('running') }
     })
     live.tracker.onToolEnd('tc', final, false)
-    assert.deepEqual(live.childIds(), ['subagent:tc:audit', 'subagent:tc:fix'])
-    assert.deepEqual(live.child('subagent:tc:fix').slice(1), [
-      taskMessage('subagent:tc:fix', 'Fix', 'entry-1'),
+    assert.deepEqual(live.childIds(), ['subagent:parent:tc:audit', 'subagent:parent:tc:fix'])
+    assert.deepEqual(live.child('subagent:parent:tc:fix').slice(1), [
+      taskMessage('subagent:parent:tc:fix', 'Fix', 'entry-1'),
       agentText('Fixed'),
       { title: 'Fix', description: 'worker' },
       idle('end_turn')
@@ -710,9 +713,9 @@ test(
     const replayed = createTracker()
     replayed.tracker.replay('tc', { workflow: 'parallel' }, final)
     assert.deepEqual(replayed.childIds(), live.childIds())
-    assert.deepEqual(replayed.child('subagent:tc:fix'), [
+    assert.deepEqual(replayed.child('subagent:parent:tc:fix'), [
       { title: 'Fix', description: 'worker' },
-      taskMessage('subagent:tc:fix', 'Fix', 'entry-1'),
+      taskMessage('subagent:parent:tc:fix', 'Fix', 'entry-1'),
       agentText('Fixed')
     ])
     live.tracker.dispose()
@@ -733,27 +736,30 @@ test(
     writeFileSync(join(dir, 'status.json'), JSON.stringify({ state: 'running', steps: steps('running') }))
 
     tracker.replay('tc', { tasks: [], async: true }, { details: { mode: 'parallel', asyncDir: dir, results: [] } })
-    const replayedDone = [{ title: 'Already done', description: 'scout' }, taskMessage('subagent:tc:0', 'Already done')]
+    const replayedDone = [
+      { title: 'Already done', description: 'scout' },
+      taskMessage('subagent:parent:tc:0', 'Already done')
+    ]
     const replayedLive = [
       { title: 'Still running', description: 'worker' },
-      taskMessage('subagent:tc:1', 'Still running', 'entry-1')
+      taskMessage('subagent:parent:tc:1', 'Still running', 'entry-1')
     ]
-    assert.deepEqual(child('subagent:tc:0'), replayedDone)
-    assert.deepEqual(child('subagent:tc:1'), replayedLive)
+    assert.deepEqual(child('subagent:parent:tc:0'), replayedDone)
+    assert.deepEqual(child('subagent:parent:tc:1'), replayedLive)
 
     // Nothing is watched until the load response has been sent.
     appendFileSync(file, jsonl(assistantEntry('Done now')))
     await new Promise(resolve => setTimeout(resolve, 30))
-    assert.deepEqual(child('subagent:tc:1'), replayedLive)
+    assert.deepEqual(child('subagent:parent:tc:1'), replayedLive)
 
     tracker.resume()
-    assert.deepEqual(child('subagent:tc:0'), [...replayedDone, idle('end_turn')])
-    assert.deepEqual(child('subagent:tc:1'), [...replayedLive, RUNNING, agentText('Done now')])
+    assert.deepEqual(child('subagent:parent:tc:0'), [...replayedDone, idle('end_turn')])
+    assert.deepEqual(child('subagent:parent:tc:1'), [...replayedLive, RUNNING, agentText('Done now')])
 
     writeFileSync(join(dir, 'status.json'), JSON.stringify({ state: 'complete', steps: steps('complete') }))
-    await waitFor(() => child('subagent:tc:1').length === 5)
-    assert.deepEqual(child('subagent:tc:1').at(-1), idle('end_turn'))
-    assert.equal(child('subagent:tc:0').length, 3)
+    await waitFor(() => child('subagent:parent:tc:1').length === 5)
+    assert.deepEqual(child('subagent:parent:tc:1').at(-1), idle('end_turn'))
+    assert.equal(child('subagent:parent:tc:0').length, 3)
     tracker.dispose()
   })
 )
