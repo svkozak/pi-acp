@@ -537,8 +537,9 @@ export class PiAcpSession {
     return turnPromise
   }
 
+  // A turn being cancelled takes no more steering messages: pi would deliver them with the next prompt.
   get isRunning(): boolean {
-    return this.pendingTurn !== null
+    return this.pendingTurn !== null && !this.cancelRequested
   }
 
   /** Inject a message into the running turn. Callers must check `isRunning` first. */

@@ -107,3 +107,19 @@ test('PiAcpSession: cancel clears queued steering messages before aborting', asy
   proc.emit({ type: 'agent_settled' })
   assert.equal(await turn, 'cancelled')
 })
+
+test('PiAcpAgent: _session/steering does not inject into a cancelled turn', async () => {
+  const { agent, session, proc } = setup()
+  const turn = session.prompt('first')
+  await session.cancel()
+
+  const res = await agent.extMethod!(
+    '_session/steering',
+    steerParams({ _meta: { steering: { idleBehavior: 'promptRequired' } } })
+  )
+
+  assert.deepEqual(res, { outcome: 'promptRequired', reason: 'noRunningTurn' })
+  assert.equal(proc.steers.length, 0)
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'cancelled')
+})
