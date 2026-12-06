@@ -53,6 +53,7 @@ function stripAnsi(s: string): string {
 type PiRpcCommand =
   | { type: 'prompt'; id?: string; message: string; images?: unknown[] }
   | { type: 'steer'; id?: string; message: string; images?: unknown[] }
+  | { type: 'clear_queue'; id?: string }
   | { type: 'abort'; id?: string }
   | { type: 'get_state'; id?: string }
   // Model
@@ -387,6 +388,12 @@ export class PiRpcProcess {
   async steer(message: string, images: unknown[] = []): Promise<void> {
     const res = await this.request({ type: 'steer', message, images })
     if (!res.success) throw new Error(`pi steer failed: ${res.error ?? JSON.stringify(res.data)}`)
+  }
+
+  /** Remove queued steering and follow-up messages that pi has not delivered yet. */
+  async clearQueue(): Promise<void> {
+    const res = await this.request({ type: 'clear_queue' })
+    if (!res.success) throw new Error(`pi clear_queue failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
 
   async abort(): Promise<void> {

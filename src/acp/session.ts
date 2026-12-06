@@ -565,6 +565,17 @@ export class PiAcpSession {
       })
     }
 
+    // pi keeps queued steering messages across an abort and delivers them with the next prompt.
+    // This runs after queued prompts are dropped above: during the await, a settling turn
+    // would otherwise start the next queued prompt despite the cancel.
+    if (this.pendingTurn) {
+      try {
+        await this.proc.clearQueue()
+      } catch {
+        // Best-effort: still abort the running turn.
+      }
+    }
+
     // Abort the currently running turn (if any). If nothing is running, this is a no-op.
     await this.proc.abort()
   }

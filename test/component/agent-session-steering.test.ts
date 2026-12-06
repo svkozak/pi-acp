@@ -88,3 +88,22 @@ test('PiAcpAgent: unknown extension methods are rejected', async () => {
   const { agent } = setup()
   await assert.rejects(() => agent.extMethod!('_nope', {}))
 })
+
+test('PiAcpSession: cancel clears queued steering messages before aborting', async () => {
+  const { session, proc } = setup()
+  const calls: string[] = []
+  proc.clearQueue = async () => {
+    calls.push('clear_queue')
+  }
+  proc.abort = async () => {
+    calls.push('abort')
+  }
+
+  const turn = session.prompt('first')
+  await session.steer('steered')
+  await session.cancel()
+
+  assert.deepEqual(calls, ['clear_queue', 'abort'])
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'cancelled')
+})

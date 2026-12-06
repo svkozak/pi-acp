@@ -62,6 +62,8 @@ export class FakePiRpcProcess {
     this.steers.push({ message, images })
   }
 
+  async clearQueue(): Promise<void> {}
+
   async abort(): Promise<void> {
     this.abortCount += 1
   }
