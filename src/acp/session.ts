@@ -731,7 +731,9 @@ export class PiAcpSession {
             // pi sometimes includes the tool call directly on the event
             (ame as any)?.toolCall ??
             // ...and always includes it in the partial assistant message at contentIndex
-            (ame as any)?.partial?.content?.[(ame as any)?.contentIndex ?? 0]
+            (ame as any)?.partial?.content?.[(ame as any)?.contentIndex ?? 0] ??
+            // pi >= 0.84 drops `partial`; its toolcall_start names the call at the top level.
+            (ame.type === 'toolcall_start' ? { id: (ame as any).id, name: (ame as any).toolName } : undefined)
 
           const toolCallId = String((toolCall as any)?.id ?? '')
           const toolName = String((toolCall as any)?.name ?? 'tool')
