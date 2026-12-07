@@ -73,8 +73,8 @@ test('PiAcpSession: usage_update carries the session cost in USD', async () => {
   ])
 })
 
-test('PiAcpSession: usage_update omits a missing or unusable cost', async () => {
-  for (const cost of [undefined, Number.NaN, -1]) {
+test('PiAcpSession: usage_update omits a missing, zero or unusable cost', async () => {
+  for (const cost of [undefined, 0, Number.NaN, Number.POSITIVE_INFINITY, -1]) {
     const conn = new FakeAgentSideConnection()
     const proc = new FakePiRpcProcess()
     proc.sessionStats = { cost, contextUsage: { tokens: 100, contextWindow: 100_000 } }

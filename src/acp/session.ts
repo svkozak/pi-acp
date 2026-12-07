@@ -77,7 +77,8 @@ const CHOICE_OPTION_PREFIX = 'choice-'
  *
  * `stats.cost` is pi's cumulative session cost. Pi prices models in US dollars per million
  * tokens (see pi's docs/rpc-commands.md, "Costs are in US dollars per million tokens"), so it
- * is reported as USD; a missing or unusable cost is omitted.
+ * is reported as USD. Like pi's footer, a zero cost (e.g. unpriced local models) is omitted, as is
+ * a missing or unusable one.
  */
 function toUsageUpdate(stats: PiSessionStats | null | undefined): SessionUpdate | null {
   const used = stats?.contextUsage?.tokens
@@ -87,7 +88,7 @@ function toUsageUpdate(stats: PiSessionStats | null | undefined): SessionUpdate 
   if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) return null
 
   const cost = stats?.cost
-  if (typeof cost !== 'number' || !Number.isFinite(cost) || cost < 0)
+  if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0)
     return { sessionUpdate: 'usage_update', used, size }
   return { sessionUpdate: 'usage_update', used, size, cost: { amount: cost, currency: 'USD' } }
 }
