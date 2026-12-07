@@ -53,3 +53,37 @@ test('PiRpcProcess keeps running when writing to stderr throws', async t => {
   await Promise.all([once(stderr, 'close'), once(stdout, 'close')])
   stdin.destroy()
 })
+
+test("PiRpcProcess adds pi's last stderr lines to the exit error, even when they arrive after 'exit'", async t => {
+  t.mock.method(process.stderr, 'write', () => true)
+  const { proc, stdout, stdin, stderr } = makeProcess()
+  const child = (proc as unknown as { child: EventEmitter }).child
+  t.after(() => {
+    stdout.destroy()
+    stdin.destroy()
+  })
+
+  const pending = proc.getState()
+  child.emit('exit', 1, null)
+  for (let i = 1; i <= 12; i++) stderr.write(`line ${i}\n`)
+  stderr.end('Error: broken extension exploded')
+
+  const lines = Array.from({ length: 9 }, (_, i) => `line ${i + 4}`)
+  const expected = `pi process exited (code=1, signal=null):\n${[...lines, 'Error: broken extension exploded'].join('\n')}`
+  await assert.rejects(pending, (err: Error) => err.message === expected)
+})
+
+test('PiRpcProcess exit error stays plain when pi wrote nothing to stderr', async t => {
+  const { proc, stdout, stdin, stderr } = makeProcess()
+  const child = (proc as unknown as { child: EventEmitter }).child
+  t.after(() => {
+    stdout.destroy()
+    stdin.destroy()
+    stderr.destroy()
+  })
+
+  const pending = proc.getState()
+  child.emit('exit', 0, null)
+
+  await assert.rejects(pending, (err: Error) => err.message === 'pi process exited (code=0, signal=null)')
+})

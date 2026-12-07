@@ -23,6 +23,11 @@ const ANSI_ESCAPE_REGEX = new RegExp(
   'g'
 )
 
+const STDERR_TAIL_LINES = 10
+const STDERR_DRAIN_TIMEOUT_MS = 250
+
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
 let stderrErrorsIgnored = false
 
 /** Best effort: a closed or broken adapter stderr must not take the adapter down. */
@@ -128,6 +133,7 @@ export class PiRpcProcess {
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
   private readonly preludeLines: string[] = []
+  private readonly stderrTail: string[] = []
   private terminalError: Error | null = null
   private exitHandlers: Array<(error: Error) => void> = []
 
@@ -137,10 +143,15 @@ export class PiRpcProcess {
     // pi reports extension load failures and other diagnostics on stderr. Tag each line with
     // pi's pid so output from concurrent sessions stays apart in the host's log.
     const stderrTag = `[pi ${child.pid ?? '?'}]`
-    readline.createInterface({ input: child.stderr }).on('line', line => {
+    const stderrLines = readline.createInterface({ input: child.stderr })
+    stderrLines.on('line', line => {
       const cleaned = stripAnsi(line).trimEnd()
-      if (cleaned) writeStderr(`${stderrTag} ${cleaned}\n`)
+      if (!cleaned) return
+      writeStderr(`${stderrTag} ${cleaned}\n`)
+      this.stderrTail.push(cleaned)
+      if (this.stderrTail.length > STDERR_TAIL_LINES) this.stderrTail.shift()
     })
+    const stderrDrained = new Promise<void>(resolve => stderrLines.once('close', resolve))
 
     const rl = readline.createInterface({ input: child.stdout })
     rl.on('line', line => {
@@ -171,11 +182,30 @@ export class PiRpcProcess {
       for (const h of this.eventHandlers) h(msg as PiRpcEvent)
     })
 
+    // pi's last stderr lines usually say why it stopped (e.g. an extension failed to load), so
+    // add them to the error. 'exit' can fire before they are read, and a write to pi's closed
+    // stdin can fail before 'exit', so wait briefly for stderr to drain and prefer the exit status.
+    let exitReason: string | undefined
+    let stdinError: Error | undefined
+    let finishing = false
+    const finishWithStderrTail = () => {
+      if (finishing) return
+      finishing = true
+      void Promise.race([stderrDrained, delay(STDERR_DRAIN_TIMEOUT_MS)]).then(() => {
+        const reason = exitReason ?? stdinError?.message ?? 'pi process exited'
+        const tail = this.stderrTail.length ? `:\n${this.stderrTail.join('\n')}` : ''
+        this.finish(new Error(`${reason}${tail}`, { cause: stdinError }))
+      })
+    }
     child.on('exit', (code, signal) => {
-      this.finish(new Error(`pi process exited (code=${code}, signal=${signal})`))
+      exitReason = `pi process exited (code=${code}, signal=${signal})`
+      finishWithStderrTail()
+    })
+    child.stdin.on('error', err => {
+      stdinError = err
+      finishWithStderrTail()
     })
     child.on('error', err => this.finish(err))
-    child.stdin.on('error', err => this.finish(err))
   }
 
   static async spawn(params: SpawnParams): Promise<PiRpcProcess> {
