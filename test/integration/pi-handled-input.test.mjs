@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, mkdir, writeFile, rm, access, realpath } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { mkdtemp, mkdir, writeFile, rm, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -71,8 +72,9 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
     pi.on('input', async (event) => event.text === 'project-probe' ? { action: 'handled' } : { action: 'continue' });
   }`
   )
-  // pi resolves cwd through symlinks (e.g. macOS /var -> /private/var) before looking up trust.
-  if (projectTrusted) await writeFile(join(agent, 'trust.json'), JSON.stringify({ [await realpath(workspace)]: true }))
+  // Key trust the way pi does: realpathSync resolves symlinks (macOS /var -> /private/var) but,
+  // unlike fs.promises.realpath, keeps Windows 8.3 names such as the runner's C:\Users\RUNNER~1.
+  if (projectTrusted) await writeFile(join(agent, 'trust.json'), JSON.stringify({ [realpathSync(workspace)]: true }))
   const child = spawn(process.execPath, [entry], {
     cwd: workspace,
     detached: process.platform !== 'win32',
