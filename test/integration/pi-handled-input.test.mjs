@@ -162,7 +162,7 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
   }
 }
 
-test('real Pi 1.8.0 prompt completion over ACP', { timeout: 180_000 }, async t => {
+test('real Pi 1.8.0 prompt completion over ACP', { timeout: 600_000 }, async t => {
   const configured = process.env.PI_ACP_TEST_ENTRY
   if (configured !== undefined) assert.ok(isAbsolute(configured), 'PI_ACP_TEST_ENTRY must be absolute')
   const entry = configured ?? join(repository, 'dist/index.js')
@@ -180,8 +180,9 @@ test('real Pi 1.8.0 prompt completion over ACP', { timeout: 180_000 }, async t =
       '--no-fund',
       '@earendil-works/pi-coding-agent@1.8.0'
     ],
-    // Node refuses to spawn .cmd files without a shell (CVE-2024-27980).
-    { timeout: 120_000, shell: process.platform === 'win32' }
+    // Node refuses to spawn .cmd files without a shell (CVE-2024-27980), and npm installs on
+    // Windows CI runners can take several minutes.
+    { timeout: 480_000, shell: process.platform === 'win32' }
   )
   const pi = join(root, 'node_modules/.bin', process.platform === 'win32' ? 'pi.cmd' : 'pi')
   let modelRequest = deferred()
