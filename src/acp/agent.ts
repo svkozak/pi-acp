@@ -4,6 +4,8 @@ import {
   type AgentSideConnection,
   type AuthenticateRequest,
   type CancelNotification,
+  type CloseSessionRequest,
+  type CloseSessionResponse,
   type InitializeRequest,
   type InitializeResponse,
   type ListSessionsRequest,
@@ -19,12 +21,11 @@ import {
   type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
   type SetSessionModeResponse,
-  type StopReason,
   type DeleteSessionRequest,
   type DeleteSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
-import { SessionManager, type PiAcpSession } from './session.js'
+import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
@@ -45,6 +46,7 @@ import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slas
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
+import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
@@ -265,6 +267,7 @@ export class PiAcpAgent implements ACPAgent {
           // **UNSTABLE** ACP capability used by Zed's codex-acp adapter.
           // Enables a native session picker in clients that support it.
           list: {},
+          close: {},
           delete: {}
         }
       }
@@ -373,15 +376,7 @@ export class PiAcpAgent implements ACPAgent {
           updateNotice
         })
 
-    if (preludeText)
-      session.setStartupInfo(preludeText)
-
-      // Policy: within a single ACP connection (one client window), keep only one live pi subprocess.
-      // This avoids leaking subprocesses when clients start new sessions but don't explicitly close old ones.
-      // It does NOT affect other client windows because they run in separate agent processes.
-      //
-      // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    if (preludeText) session.setStartupInfo(preludeText)
 
     const response = {
       sessionId: session.sessionId,
@@ -447,6 +442,14 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async prompt(params: PromptRequest): Promise<PromptResponse> {
+    try {
+      return await this.runPrompt(params)
+    } catch (error) {
+      throw toPromptError(error)
+    }
+  }
+
+  private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
     const session = await this.restoreSession(params.sessionId)
 
     const { message, images } = promptToPiMessage(params.prompt)
@@ -884,14 +887,12 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined)
+    return { stopReason: await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined) }
+  }
 
-    // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
-    // unless we know this was a cancellation.
-    const stopReason: StopReason =
-      result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
-
-    return { stopReason }
+  async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    this.sessions.close(params.sessionId)
+    return {}
   }
 
   async cancel(params: CancelNotification): Promise<void> {
@@ -962,10 +963,6 @@ export class PiAcpAgent implements ACPAgent {
     const { configOptions, models, modes } = configuration
     const fileCommands = loadSlashCommands(params.cwd)
 
-    // Policy: within a single ACP connection (one Zed window), keep only one live pi subprocess.
-    // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
-
     // (Optional) ensure mapping stays fresh.
     this.store.upsert({
       sessionId: params.sessionId,
@@ -976,6 +973,9 @@ export class PiAcpAgent implements ACPAgent {
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
+    // A toolResult message carries only the output; the call's arguments live on the assistant
+    // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
+    const toolInputs = new Map<string, unknown>()
 
     for (const m of messages) {
       const role = String(m?.role ?? '')
@@ -994,6 +994,11 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (role === 'assistant') {
+        for (const block of Array.isArray(m?.content) ? m.content : []) {
+          if (block?.type === 'toolCall' && typeof block.id === 'string') {
+            toolInputs.set(block.id, block.arguments)
+          }
+        }
         const text = normalizePiAssistantText(m?.content)
         if (text) {
           await this.conn.sessionUpdate({
@@ -1009,6 +1014,7 @@ export class PiAcpAgent implements ACPAgent {
       if (role === 'toolResult') {
         const toolName = String((m as any)?.toolName ?? 'tool')
         const toolCallId = String((m as any)?.toolCallId ?? crypto.randomUUID())
+        const toolInput = toolInputs.get(toolCallId)
         const isError = Boolean((m as any)?.isError)
         const isBash = isBashTool(toolName)
 
@@ -1019,9 +1025,10 @@ export class PiAcpAgent implements ACPAgent {
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: bashCommand(m) ?? toolName,
+              title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
               kind: 'execute',
-              status: 'completed',
+              status: isError ? 'failed' : 'completed',
+              rawInput: toolInput ?? null,
               content: bashTerminalContent(toolCallId),
               _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
             }
@@ -1049,9 +1056,10 @@ export class PiAcpAgent implements ACPAgent {
             sessionUpdate: 'tool_call',
             toolCallId,
             title: toolName,
-            kind: toolName === 'read' ? 'read' : toolName === 'write' || toolName === 'edit' ? 'edit' : 'other',
-            status: 'completed',
-            rawInput: null,
+            kind: toToolKind(toolName),
+            status: isError ? 'failed' : 'completed',
+            locations: toToolCallLocations(toolInput, params.cwd),
+            rawInput: toolInput ?? null,
             rawOutput: m
           }
         })
@@ -1301,6 +1309,17 @@ function buildConfigOptions(state: {
   return configOptions
 }
 
+// Clients may reject a model whose display name is blank or equal to its id
+// (JetBrains IDEs drop the whole selector in that case), so always derive a distinct one.
+function advertisedModel(provider: string, id: string, rawName: unknown): AdvertisedModel {
+  const name = String(rawName ?? '').trim() || id
+  return {
+    modelId: `${provider}/${id}`,
+    name: name === id ? `${id} (${provider})` : `${provider}/${name}`,
+    description: null
+  }
+}
+
 async function getModelState(
   proc: PiRpcProcess,
   pre?: { state?: any | null; availableModels?: any | null }
@@ -1327,13 +1346,7 @@ async function getModelState(
       const provider = String(m?.provider ?? '').trim()
       const id = String(m?.id ?? '').trim()
       if (!provider || !id) return null
-
-      const name = String(m?.name ?? id)
-      return {
-        modelId: `${provider}/${id}`,
-        name: `${provider}/${name}`,
-        description: null
-      } satisfies AdvertisedModel
+      return advertisedModel(provider, id, m?.name)
     })
     .filter(Boolean) as AdvertisedModel[]
 
@@ -1354,7 +1367,12 @@ async function getModelState(
   if (model && typeof model === 'object') {
     const provider = String((model as any).provider ?? '').trim()
     const id = String((model as any).id ?? '').trim()
-    if (provider && id) currentModelId = `${provider}/${id}`
+    if (provider && id) {
+      currentModelId = `${provider}/${id}`
+      if (!availableModels.some(m => m.modelId === currentModelId)) {
+        availableModels.push(advertisedModel(provider, id, (model as any).name))
+      }
+    }
   }
 
   if (!availableModels.length && !currentModelId) return null
@@ -1582,7 +1600,7 @@ function buildStartupInfo(opts: {
 
   // Prompts
   const promptsItems: string[] = []
-  const promptsDir = join(process.env.HOME ?? '', '.pi', 'agent', 'prompts')
+  const promptsDir = join(getAgentDir(), 'prompts')
   try {
     const prompts = readdirSync(promptsDir).filter(f => f.endsWith('.md'))
     for (const f of prompts) promptsItems.push(`/${basename(f, '.md')}`)
@@ -1593,7 +1611,7 @@ function buildStartupInfo(opts: {
 
   // Extensions
   const extItems: string[] = []
-  const extDir = join(process.env.HOME ?? '', '.pi', 'agent', 'extensions')
+  const extDir = join(getAgentDir(), 'extensions')
   try {
     const exts = readdirSync(extDir).filter(f => f.endsWith('.ts') || f.endsWith('.js'))
     for (const f of exts) extItems.push(join(extDir, f))
