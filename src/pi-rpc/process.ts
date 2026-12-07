@@ -122,7 +122,9 @@ export class PiRpcProcess {
     // U+2028/U+2029 which are valid inside JSON strings, corrupting the stream.
     // Use a manual buffer that splits only on \n.
     const decoder = new StringDecoder('utf8')
-    let buf = ''
+    // Pieces of the current unterminated line; joined once its \n arrives, so a multi-MB
+    // response (e.g. get_messages) is not rescanned for every chunk.
+    let partial: string[] = []
 
     const onLine = (line: string) => {
       if (line.endsWith('\r')) line = line.slice(0, -1)
@@ -149,18 +151,27 @@ export class PiRpcProcess {
       for (const h of this.eventHandlers) h(msg as PiRpcEvent)
     }
 
+    const takeLine = (tail: string): string => {
+      partial.push(tail)
+      const line = partial.join('')
+      partial = []
+      return line
+    }
+
     child.stdout.on('data', (chunk: Buffer) => {
-      buf += decoder.write(chunk)
+      const text = decoder.write(chunk)
+      let start = 0
       let nl: number
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        onLine(buf.slice(0, nl))
-        buf = buf.slice(nl + 1)
+      while ((nl = text.indexOf('\n', start)) !== -1) {
+        onLine(takeLine(text.slice(start, nl)))
+        start = nl + 1
       }
+      if (start < text.length) partial.push(text.slice(start))
     })
 
     child.stdout.on('end', () => {
-      buf += decoder.end()
-      if (buf.length > 0) onLine(buf)
+      const line = takeLine(decoder.end())
+      if (line) onLine(line)
     })
 
     child.on('exit', (code, signal) => {
