@@ -547,8 +547,14 @@ export class PiAcpSession {
     await this.flushEmits()
   }
 
-  private async settleTurn(turn = this.pendingTurn, handled = false): Promise<void> {
-    if (!turn || this.pendingTurn !== turn || (handled && turn.modelStarted)) return
+  // Settling can start the next queued turn. If that throws, fail the session loudly rather than
+  // leaving the queue stalled with an unhandled rejection.
+  private settleTurnGuarded(turn: PendingTurn, handled = false): void {
+    void this.settleTurn(turn, handled).catch(err => this.fail(err instanceof Error ? err : new Error(String(err))))
+  }
+
+  private async settleTurn(turn: PendingTurn, handled = false): Promise<void> {
+    if (this.pendingTurn !== turn || (handled && turn.modelStarted)) return
 
     // Deliver pi events and context usage before settling the ACP request.
     await this.publishContextUsage()
@@ -657,18 +663,16 @@ export class PiAcpSession {
     // Completion is normally determined by pi events, not the RPC response: retry,
     // compaction, or queued continuations may emit multiple `agent_end` events before
     // `agent_settled`. Input handled without model work emits no `agent_settled`.
-    this.proc
-      .prompt(t.message, t.images)
-      .then(
-        disposition => (disposition === 'handled' ? this.settleTurn(turn, true) : undefined),
-        err => {
-          if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
-          const error = toPromptError(err)
-          this.settleTurns(this.cancelRequested ? undefined : error)
-        }
-      )
-      // Settling can start the next queued turn; don't let a failure there stall the queue silently.
-      .catch(err => this.fail(err instanceof Error ? err : new Error(String(err))))
+    this.proc.prompt(t.message, t.images).then(
+      disposition => {
+        if (disposition === 'handled') this.settleTurnGuarded(turn, true)
+      },
+      err => {
+        if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
+        const error = toPromptError(err)
+        this.settleTurns(this.cancelRequested ? undefined : error)
+      }
+    )
   }
 
   private handlePiEvent(ev: PiRpcEvent) {
@@ -1054,7 +1058,7 @@ export class PiAcpSession {
       }
 
       case 'agent_settled': {
-        void this.settleTurn()
+        if (this.pendingTurn) this.settleTurnGuarded(this.pendingTurn)
         break
       }
 
