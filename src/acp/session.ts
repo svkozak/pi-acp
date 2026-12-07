@@ -83,14 +83,16 @@ function toUsageUpdate(stats: PiSessionStats | null | undefined): SessionUpdate 
 }
 
 /**
- * ACP has no neutral option kind, so a declining name (No, Cancel, Deny…) must be `reject_once`;
- * stamping every option `allow_once` tells the host a "No" is an approval.
+ * ACP has no neutral option kind, so a declining label (No, Cancel, Deny…) must be `reject_once`;
+ * stamping every option `allow_once` tells the host a "No" is an approval. Only a leading decline
+ * word or a negated approval counts: "Don't ask again" and "Never ask again" are approvals.
  */
-const REJECT_OPTION_NAME =
-  /^\s*(no\b|n\/a\b|never\b|not\b|none\b|cancel|abort|decline|deny|den(y|ied)|disallow|reject|refuse|skip|stop|don'?t\b|do not\b)/i
+const DECLINE_OPTION_NAME = /^\s*(?:no|deny|denied|reject|decline|cancel|abort|refuse|disallow|block|not now)\b/i
+const NEGATED_APPROVAL_OPTION_NAME =
+  /^\s*(?:do not|don['\u2019]?t|never)\s+(?:allow|approve|accept|run|proceed|continue)\b/i
 
 function toPermissionOptionKind(name: string): PermissionOption['kind'] {
-  return REJECT_OPTION_NAME.test(name) ? 'reject_once' : 'allow_once'
+  return DECLINE_OPTION_NAME.test(name) || NEGATED_APPROVAL_OPTION_NAME.test(name) ? 'reject_once' : 'allow_once'
 }
 
 function findUniqueLineNumber(text: string, needle: string): number | undefined {
@@ -329,6 +331,9 @@ export class PiAcpSession {
   private fileSnapshots = new Map<string, { path: string; oldText: string | null }>()
   private fileMutationToolCallIds = new Set<string>()
   private bashToolCallIds = new Set<string>()
+  private toolCallsAwaitingOutput = new Set<string>()
+  private toolCallsHeldByDialog = new Set<string>()
+  private openExtensionDialogs = 0
   private bashOutputSnapshots = new Map<string, string>()
 
   // Ensure `session/update` notifications are sent in order and can be awaited
@@ -597,6 +602,8 @@ export class PiAcpSession {
 
   private cleanupToolCall(toolCallId: string): void {
     this.currentToolCalls.delete(toolCallId)
+    this.toolCallsAwaitingOutput.delete(toolCallId)
+    this.toolCallsHeldByDialog.delete(toolCallId)
     this.fileSnapshots.delete(toolCallId)
     this.fileMutationToolCallIds.delete(toolCallId)
     this.bashToolCallIds.delete(toolCallId)
@@ -704,7 +711,7 @@ export class PiAcpSession {
 
             const locations = toToolCallLocations(rawInput, this.cwd)
             const existingStatus = this.currentToolCalls.get(toolCallId)
-            // IMPORTANT: never downgrade status (e.g. if we already marked in_progress via tool_execution_update).
+            // IMPORTANT: never downgrade status (e.g. if we already marked in_progress via tool_execution_start).
             const status = existingStatus ?? 'pending'
 
             if (isBashTool(toolName)) {
@@ -749,24 +756,23 @@ export class PiAcpSession {
         break
       }
 
-      // pi emits this before its tool_call hooks run (prepareToolCall), so the call may still be
-      // held at an extension's permission gate: report `pending`, not `in_progress`.
       case 'tool_execution_start': {
         const toolCallId = String((ev as any).toolCallId ?? crypto.randomUUID())
         const toolName = String((ev as any).toolName ?? 'tool')
         const args = (ev as any).args
+        this.toolCallsAwaitingOutput.add(toolCallId)
         let line: number | undefined
 
         if (isBashTool(toolName)) {
           const locations = toToolCallLocations(args, this.cwd)
           const existingStatus = this.currentToolCalls.get(toolCallId)
-          this.currentToolCalls.set(toolCallId, 'pending')
+          this.currentToolCalls.set(toolCallId, 'in_progress')
           this.emitBashToolCall({
             sessionUpdate: existingStatus ? 'tool_call_update' : 'tool_call',
             toolCallId,
             toolName,
             args,
-            status: 'pending',
+            status: 'in_progress',
             locations,
             includeTerminal: !existingStatus
           })
@@ -802,22 +808,22 @@ export class PiAcpSession {
 
         // If we already surfaced the tool call while the model streamed it, just transition.
         if (!this.currentToolCalls.has(toolCallId)) {
-          this.currentToolCalls.set(toolCallId, 'pending')
+          this.currentToolCalls.set(toolCallId, 'in_progress')
           this.emit({
             sessionUpdate: 'tool_call',
             toolCallId,
             title: toolName,
             kind: toToolKind(toolName),
-            status: 'pending',
+            status: 'in_progress',
             locations,
             rawInput: args
           })
         } else {
-          this.currentToolCalls.set(toolCallId, 'pending')
+          this.currentToolCalls.set(toolCallId, 'in_progress')
           this.emit({
             sessionUpdate: 'tool_call_update',
             toolCallId,
-            status: 'pending',
+            status: 'in_progress',
             locations,
             rawInput: args
           })
@@ -826,11 +832,12 @@ export class PiAcpSession {
         break
       }
 
-      // Output means the call is past every gate, so `in_progress` starts here.
       case 'tool_execution_update': {
         const toolCallId = String((ev as any).toolCallId ?? '')
         if (!toolCallId) break
 
+        this.toolCallsAwaitingOutput.delete(toolCallId)
+        this.toolCallsHeldByDialog.delete(toolCallId)
         if (this.currentToolCalls.has(toolCallId)) this.currentToolCalls.set(toolCallId, 'in_progress')
 
         const partial = (ev as any).partialResult
@@ -990,6 +997,39 @@ export class PiAcpSession {
     }
   }
 
+  /**
+   * pi emits `tool_execution_start` before its `tool_call` hooks run, and its UI requests carry no
+   * tool call id. While a dialog is open, show started calls that have produced no output yet as
+   * `pending`, since one of them is likely waiting on that dialog. They resume as `in_progress`
+   * only on approval; after a decline pi ends the gated call, so it stays `pending` until then.
+   */
+  private async withToolCallsHeldForDialog(run: () => Promise<boolean>): Promise<void> {
+    this.openExtensionDialogs++
+    for (const toolCallId of this.toolCallsAwaitingOutput) {
+      if (this.currentToolCalls.get(toolCallId) !== 'in_progress') continue
+      this.toolCallsHeldByDialog.add(toolCallId)
+      this.setToolCallStatus(toolCallId, 'pending')
+    }
+
+    let approved = false
+    try {
+      approved = await run()
+    } finally {
+      this.openExtensionDialogs--
+      if (approved && this.openExtensionDialogs === 0) {
+        for (const toolCallId of this.toolCallsHeldByDialog) {
+          if (this.currentToolCalls.get(toolCallId) === 'pending') this.setToolCallStatus(toolCallId, 'in_progress')
+        }
+      }
+      if (this.openExtensionDialogs === 0) this.toolCallsHeldByDialog.clear()
+    }
+  }
+
+  private setToolCallStatus(toolCallId: string, status: 'pending' | 'in_progress'): void {
+    this.currentToolCalls.set(toolCallId, status)
+    this.emit({ sessionUpdate: 'tool_call_update', toolCallId, status })
+  }
+
   private async handleExtensionUiRequest(ev: PiRpcEvent): Promise<void> {
     const id = stringProp(ev, 'id')
     const method = stringProp(ev, 'method')
@@ -998,12 +1038,12 @@ export class PiAcpSession {
     }
 
     if (method === 'select') {
-      await this.handleExtensionSelect(ev, id)
+      await this.withToolCallsHeldForDialog(() => this.handleExtensionSelect(ev, id))
       return
     }
 
     if (method === 'confirm') {
-      await this.handleExtensionConfirm(ev, id)
+      await this.withToolCallsHeldForDialog(() => this.handleExtensionConfirm(ev, id))
       return
     }
 
@@ -1032,12 +1072,12 @@ export class PiAcpSession {
     await this.proc.sendExtensionUiResponse({ id, cancelled: true })
   }
 
-  private async handleExtensionSelect(ev: PiRpcEvent, id: string): Promise<void> {
+  private async handleExtensionSelect(ev: PiRpcEvent, id: string): Promise<boolean> {
     const rawOptions = ev.options
     const options = Array.isArray(rawOptions) ? rawOptions.map(option => String(option)) : []
     if (!options.length) {
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
-      return
+      return false
     }
 
     const permissionOptions: PermissionOption[] = options.map((name, index) => ({
@@ -1048,27 +1088,30 @@ export class PiAcpSession {
 
     const selected = await this.requestExtensionPermission(id, ev, permissionOptions)
     if (selected === null) {
-      return
+      return false
     }
 
     const selectedOptionId = selected.outcome.outcome === 'selected' ? selected.outcome.optionId : null
     const index = selectedOptionId === null ? null : optionIndex(selectedOptionId)
     const value = index === null ? null : (options.at(index) ?? null)
     await this.proc.sendExtensionUiResponse(value === null ? { id, cancelled: true } : { id, value })
+    return index !== null && permissionOptions[index]?.kind === 'allow_once'
   }
 
-  private async handleExtensionConfirm(ev: PiRpcEvent, id: string): Promise<void> {
+  private async handleExtensionConfirm(ev: PiRpcEvent, id: string): Promise<boolean> {
     const selected = await this.requestExtensionPermission(id, ev, CONFIRM_PERMISSION_OPTIONS)
     if (selected === null) {
-      return
+      return false
     }
 
     if (selected.outcome.outcome === 'cancelled') {
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
-      return
+      return false
     }
 
-    await this.proc.sendExtensionUiResponse({ id, confirmed: selected.outcome.optionId === 'yes' })
+    const confirmed = selected.outcome.optionId === 'yes'
+    await this.proc.sendExtensionUiResponse({ id, confirmed })
+    return confirmed
   }
 
   private async requestExtensionPermission(

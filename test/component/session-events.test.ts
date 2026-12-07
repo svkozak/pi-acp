@@ -96,9 +96,7 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[0]!.update as any).toolCallId, 't1')
   assert.equal((conn.updates[0]!.update as any).title, 'ls')
   assert.equal((conn.updates[0]!.update as any).kind, 'execute')
-  // pi emits tool_execution_start before it runs the `tool_call` hook, so the call may still be
-  // blocked by an extension at this point: `pending`, not `in_progress`.
-  assert.equal((conn.updates[0]!.update as any).status, 'pending')
+  assert.equal((conn.updates[0]!.update as any).status, 'in_progress')
   assert.equal((conn.updates[0]!.update as any).locations, undefined)
   assert.deepEqual((conn.updates[0]!.update as any).content, [{ type: 'terminal', terminalId: 't1' }])
   assert.deepEqual((conn.updates[0]!.update as any)._meta, {
@@ -126,11 +124,8 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[2]!.update as any).rawOutput, undefined)
 })
 
-test('PiAcpSession: tool_execution_start is pending, tool_execution_update is in_progress', async () => {
-  const conn = new FakeAgentSideConnection()
-  const proc = new FakePiRpcProcess()
-
-  new PiAcpSession({
+function newSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
+  return new PiAcpSession({
     sessionId: 's1',
     cwd: process.cwd(),
     mcpServers: [],
@@ -138,58 +133,118 @@ test('PiAcpSession: tool_execution_start is pending, tool_execution_update is in
     conn: asAgentConn(conn),
     fileCommands: []
   })
+}
 
-  // pi emits tool_execution_start before prepareToolCall, which is where an extension's blocking
-  // `tool_call` hook runs. A host must not be told the tool is running while it is still gated.
-  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'a.txt' } })
+const tick = () => new Promise(r => setTimeout(r, 0))
 
-  await new Promise(r => setTimeout(r, 0))
+test('PiAcpSession: a tool without partial output is in_progress from start to end', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
 
-  assert.equal(conn.updates.length, 1)
-  assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.equal((conn.updates[0]!.update as any).status, 'pending')
-
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
   proc.emit({
-    type: 'tool_execution_update',
+    type: 'tool_execution_end',
     toolCallId: 't1',
-    partialResult: { content: [{ type: 'text', text: 'reading' }] }
+    isError: false,
+    result: { content: [{ type: 'text', text: 'ok' }] }
   })
+  await tick()
 
-  await new Promise(r => setTimeout(r, 0))
-
-  assert.equal(conn.updates.length, 2)
-  assert.equal(conn.updates[1]!.update.sessionUpdate, 'tool_call_update')
-  assert.equal((conn.updates[1]!.update as any).status, 'in_progress')
+  assert.deepEqual(
+    conn.updates.map(u => (u.update as any).status),
+    ['in_progress', 'completed']
+  )
 })
 
-test('PiAcpSession: a blocked tool call never reports in_progress', async () => {
+test('PiAcpSession: a started tool is pending while a gate dialog is open and resumes on approval', async () => {
   const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'choice-0' } }
   const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
 
-  new PiAcpSession({
-    sessionId: 's1',
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'sleep 60' } })
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-1',
+    method: 'select',
+    title: 'Allow bash?',
+    options: ['Allow', 'Deny']
   })
+  await tick()
 
-  // The shape a gate extension produces: start, then the hook blocks, so the call ends without
-  // ever executing. Nothing in between may claim the tool ran.
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'in_progress'])
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-1', value: 'Allow' }])
+})
+
+test('PiAcpSession: a tool declined at a gate dialog never returns to in_progress', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'no' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
   proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Allow write?', message: 'a.txt' })
+  await tick()
   proc.emit({
     type: 'tool_execution_end',
     toolCallId: 't1',
     isError: true,
     result: { content: [{ type: 'text', text: 'denied by host' }] }
   })
+  await tick()
 
-  await new Promise(r => setTimeout(r, 0))
-
-  const statuses = conn.updates.map(u => (u.update as any).status)
-  assert.deepEqual(statuses, ['pending', 'failed'])
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'failed'])
 })
+
+test('PiAcpSession: a tool already producing output is not held by a dialog', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'yes' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'a.txt' } })
+  proc.emit({
+    type: 'tool_execution_update',
+    toolCallId: 't1',
+    partialResult: { content: [{ type: 'text', text: 'reading' }] }
+  })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Continue?', message: '' })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'in_progress'])
+})
+
+for (const [label, kind] of [
+  ['No', 'reject_once'],
+  ['Deny', 'reject_once'],
+  ['Cancel', 'reject_once'],
+  ['Not now', 'reject_once'],
+  ["Don't allow", 'reject_once'],
+  ['Don\u2019t allow', 'reject_once'],
+  ['Never allow', 'reject_once'],
+  ['Yes', 'allow_once'],
+  ["Don't ask again", 'allow_once'],
+  ['Never ask again', 'allow_once'],
+  ['Skip tests and deploy', 'allow_once'],
+  ['Stop asking, allow all', 'allow_once'],
+  ['None of these, use defaults', 'allow_once']
+] as const) {
+  test(`PiAcpSession: select option ${JSON.stringify(label)} is typed ${kind}`, async () => {
+    const conn = new FakeAgentSideConnection()
+    conn.nextPermissionResponse = { outcome: { outcome: 'cancelled' } }
+    const proc = new FakePiRpcProcess()
+    newSession(conn, proc)
+
+    proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Pick', options: [label] })
+    await tick()
+
+    assert.equal((conn.permissionRequests[0] as any).options[0].kind, kind)
+  })
+}
 
 test('PiAcpSession: a declining select option is typed reject_once', async () => {
   const conn = new FakeAgentSideConnection()
