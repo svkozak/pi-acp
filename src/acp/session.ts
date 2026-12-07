@@ -18,7 +18,7 @@ import {
   type PiRpcEvent,
   type PiSessionStats
 } from '../pi-rpc/process.js'
-import { maybeAuthRequiredError } from './auth-required.js'
+import { toPromptError } from './prompt-error.js'
 import { SessionStore } from './session-store.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
 import {
@@ -42,11 +42,13 @@ type SessionCreateParams = {
   piCommand?: string
 }
 
-export type StopReason = 'end_turn' | 'cancelled' | 'error'
+export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
 
 type PendingTurn = {
   modelStarted: boolean
   title?: string
+  error?: Error
+  completionReason: 'end_turn' | 'max_tokens'
   resolve: (reason: StopReason) => void
   reject: (err: unknown) => void
 }
@@ -81,6 +83,19 @@ function toUsageUpdate(stats: PiSessionStats | null | undefined): SessionUpdate 
   if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) return null
 
   return { sessionUpdate: 'usage_update', used, size }
+}
+
+/**
+ * ACP has no neutral option kind, so a declining label (No, Cancel, Deny…) must be `reject_once`;
+ * stamping every option `allow_once` tells the host a "No" is an approval. Only a leading decline
+ * word or a negated approval counts: "Don't ask again" and "Never ask again" are approvals.
+ */
+const DECLINE_OPTION_NAME = /^\s*(?:no|deny|denied|reject|decline|cancel|abort|refuse|disallow|block|not now)\b/i
+const NEGATED_APPROVAL_OPTION_NAME =
+  /^\s*(?:do not|don['\u2019]?t|never)\s+(?:allow|approve|accept|run|proceed|continue)\b/i
+
+function toPermissionOptionKind(name: string): PermissionOption['kind'] {
+  return DECLINE_OPTION_NAME.test(name) || NEGATED_APPROVAL_OPTION_NAME.test(name) ? 'reject_once' : 'allow_once'
 }
 
 function findUniqueLineNumber(text: string, needle: string): number | undefined {
@@ -192,20 +207,8 @@ export class SessionManager {
   close(sessionId: string): void {
     const s = this.sessions.get(sessionId)
     if (!s) return
-    try {
-      s.proc.dispose?.()
-    } catch {
-      // ignore
-    }
+    s.dispose()
     this.sessions.delete(sessionId)
-  }
-
-  /** Close all sessions except the one with `keepSessionId`. */
-  closeAllExcept(keepSessionId: string): void {
-    for (const [id] of this.sessions) {
-      if (id === keepSessionId) continue
-      this.close(id)
-    }
   }
 
   async create(params: SessionCreateParams): Promise<PiAcpSession> {
@@ -302,6 +305,10 @@ export class PiAcpSession {
 
   // Current in-flight turn (if any). Additional prompts are queued.
   private pendingTurn: PendingTurn | null = null
+  private disposed = false
+  private terminalError: Error | null = null
+  private unsubscribeEvents: () => void = () => {}
+  private unsubscribeExit: () => void = () => {}
   private readonly turnQueue: QueuedTurn[] = []
   // Track tool call statuses and ensure they are monotonic (pending -> in_progress -> completed).
   // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
@@ -314,6 +321,9 @@ export class PiAcpSession {
   private fileSnapshots = new Map<string, { path: string; oldText: string | null }>()
   private fileMutationToolCallIds = new Set<string>()
   private bashToolCallIds = new Set<string>()
+  private toolCallsAwaitingOutput = new Set<string>()
+  private toolCallsHeldByDialog = new Set<string>()
+  private openExtensionDialogs = 0
   private bashOutputSnapshots = new Map<string, string>()
 
   // Ensure `session/update` notifications are sent in order and can be awaited
@@ -337,7 +347,35 @@ export class PiAcpSession {
     this.fileCommands = opts.fileCommands ?? []
     this.initialTitlePending = opts.autoTitle ?? false
 
-    this.proc.onEvent(ev => this.handlePiEvent(ev))
+    this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
+    this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.cancelRequested = true
+    this.unsubscribeEvents()
+    this.unsubscribeExit()
+    this.settleTurns()
+    this.proc.dispose?.()
+  }
+
+  private settleTurns(error?: Error): void {
+    const turns = [...(this.pendingTurn ? [this.pendingTurn] : []), ...this.turnQueue.splice(0)]
+    this.pendingTurn = null
+    this.emit({ sessionUpdate: 'session_info_update', _meta: { piAcp: { queueDepth: 0, running: false } } })
+    const delivered = this.flushEmits()
+    for (const turn of turns) {
+      if (error) void delivered.then(() => turn.reject(error))
+      else turn.resolve('cancelled')
+    }
+  }
+
+  private fail(error: Error): void {
+    if (this.disposed || this.terminalError) return
+    this.terminalError = toPromptError(error)
+    this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
   }
 
   setStartupInfo(text: string) {
@@ -361,6 +399,8 @@ export class PiAcpSession {
   }
 
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
+    if (this.terminalError) throw this.terminalError
+    if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
     // pi RPC mode disables slash command expansion, so we do it here.
     const expandedMessage = expandSlashCommand(message, this.fileCommands)
 
@@ -420,10 +460,6 @@ export class PiAcpSession {
     await this.proc.abort()
   }
 
-  wasCancelRequested(): boolean {
-    return this.cancelRequested
-  }
-
   async setSessionName(name: string): Promise<void> {
     return this.enqueueTitleUpdate(async () => {
       await this.proc.setSessionName(name)
@@ -471,13 +507,16 @@ export class PiAcpSession {
   }
 
   private emit(update: SessionUpdate): void {
+    if (this.disposed) return
     // Serialize update delivery.
     this.lastEmit = this.lastEmit
       .then(() =>
-        this.conn.sessionUpdate({
-          sessionId: this.sessionId,
-          update
-        })
+        this.disposed
+          ? undefined
+          : this.conn.sessionUpdate({
+              sessionId: this.sessionId,
+              update
+            })
       )
       .catch(() => {
         // Ignore notification errors (client may have gone away). We still want
@@ -510,12 +549,17 @@ export class PiAcpSession {
 
   private async settleTurn(turn = this.pendingTurn, handled = false): Promise<void> {
     if (!turn || this.pendingTurn !== turn || (handled && turn.modelStarted)) return
-    // Ensure all updates derived from pi events (plus the final usage update) are
-    // delivered before we resolve the ACP `session/prompt` request.
-    await this.publishContextUsage()
-    if (this.pendingTurn !== turn || (handled && turn.modelStarted)) return
 
-    const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
+    // Deliver pi events and context usage before settling the ACP request.
+    await this.publishContextUsage()
+    if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
+    if (handled && turn.modelStarted) return
+    if (!this.cancelRequested && turn.error) {
+      this.settleTurns(turn.error)
+      return
+    }
+
+    const reason: StopReason = this.cancelRequested ? 'cancelled' : turn.completionReason
     turn.resolve(reason)
     this.pendingTurn = null
 
@@ -583,6 +627,8 @@ export class PiAcpSession {
 
   private cleanupToolCall(toolCallId: string): void {
     this.currentToolCalls.delete(toolCallId)
+    this.toolCallsAwaitingOutput.delete(toolCallId)
+    this.toolCallsHeldByDialog.delete(toolCallId)
     this.fileSnapshots.delete(toolCallId)
     this.fileMutationToolCallIds.delete(toolCallId)
     this.bashToolCallIds.delete(toolCallId)
@@ -592,7 +638,13 @@ export class PiAcpSession {
   private startTurn(t: QueuedTurn): void {
     this.cancelRequested = false
 
-    const turn: PendingTurn = { modelStarted: false, title: t.title, resolve: t.resolve, reject: t.reject }
+    const turn: PendingTurn = {
+      modelStarted: false,
+      title: t.title,
+      resolve: t.resolve,
+      reject: t.reject,
+      completionReason: 'end_turn'
+    }
     this.pendingTurn = turn
     void this.maybeAutoTitle(t.title)
 
@@ -602,44 +654,46 @@ export class PiAcpSession {
       _meta: { piAcp: { queueDepth: this.turnQueue.length, running: true } }
     })
 
-    // Handled input need not start model work or emit agent_settled. Started
-    // model work still waits for settlement across retries and continuations.
+    // Completion is normally determined by pi events, not the RPC response: retry,
+    // compaction, or queued continuations may emit multiple `agent_end` events before
+    // `agent_settled`. Input handled without model work emits no `agent_settled`.
     this.proc
       .prompt(t.message, t.images)
-      .then(disposition => {
-        if (disposition === 'handled') return this.settleTurn(turn, true)
-      })
-      .catch(err => {
-        // If the subprocess errors before we get `agent_settled`, treat as error unless cancelled.
-        // Also ensure we flush any already-enqueued updates first.
-        void this.flushEmits().finally(() => {
-          if (this.pendingTurn !== turn) return
-          // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
-          const authErr = maybeAuthRequiredError(err)
-          if (authErr) {
-            turn.reject(authErr)
-          } else {
-            const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
-            turn.resolve(reason)
-          }
-
-          this.pendingTurn = null
-
-          // If the prompt failed, do not automatically proceed—pi may be unhealthy.
-          // But we still clear the queueDepth metadata.
-          this.emit({
-            sessionUpdate: 'session_info_update',
-            _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
-          })
-        })
-        void err
-      })
+      .then(
+        disposition => (disposition === 'handled' ? this.settleTurn(turn, true) : undefined),
+        err => {
+          if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
+          const error = toPromptError(err)
+          this.settleTurns(this.cancelRequested ? undefined : error)
+        }
+      )
+      // Settling can start the next queued turn; don't let a failure there stall the queue silently.
+      .catch(err => this.fail(err instanceof Error ? err : new Error(String(err))))
   }
 
   private handlePiEvent(ev: PiRpcEvent) {
+    if (this.disposed || this.terminalError) return
     const type = String((ev as any).type ?? '')
 
     switch (type) {
+      case 'message_end': {
+        const message = ev.message
+        if (
+          !this.pendingTurn ||
+          !message ||
+          typeof message !== 'object' ||
+          !('role' in message) ||
+          message.role !== 'assistant'
+        )
+          break
+        const reason = stringProp(message, 'stopReason')
+        this.pendingTurn.completionReason = reason === 'length' ? 'max_tokens' : 'end_turn'
+        if (reason === 'error') this.pendingTurn.error = toPromptError(stringProp(message, 'errorMessage'))
+        else if (reason === 'aborted') this.cancelRequested = true
+        else if (reason) this.pendingTurn.error = undefined
+        break
+      }
+
       case 'session_info_changed': {
         const name = (ev as { name?: unknown }).name
         if (typeof name === 'string' || name === undefined) this.publishTitle(name ?? null)
@@ -743,6 +797,7 @@ export class PiAcpSession {
         const toolCallId = String((ev as any).toolCallId ?? crypto.randomUUID())
         const toolName = String((ev as any).toolName ?? 'tool')
         const args = (ev as any).args
+        this.toolCallsAwaitingOutput.add(toolCallId)
         let line: number | undefined
 
         if (isBashTool(toolName)) {
@@ -817,6 +872,10 @@ export class PiAcpSession {
       case 'tool_execution_update': {
         const toolCallId = String((ev as any).toolCallId ?? '')
         if (!toolCallId) break
+
+        this.toolCallsAwaitingOutput.delete(toolCallId)
+        this.toolCallsHeldByDialog.delete(toolCallId)
+        if (this.currentToolCalls.has(toolCallId)) this.currentToolCalls.set(toolCallId, 'in_progress')
 
         const partial = (ev as any).partialResult
         if (this.bashToolCallIds.has(toolCallId)) {
@@ -918,6 +977,23 @@ export class PiAcpSession {
       }
 
       case 'auto_retry_end': {
+        if (ev.success === false) {
+          if (this.pendingTurn) {
+            const reason = stringProp(ev, 'finalError')?.trim()
+            const error = toPromptError(reason || this.pendingTurn.error)
+            const attempt = ev.attempt
+            this.pendingTurn.error =
+              typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt > 0
+                ? new RequestError(
+                    error.code,
+                    `${error.message} (after ${attempt} ${attempt === 1 ? 'retry' : 'retries'})`,
+                    error.data
+                  )
+                : error
+          }
+          break
+        }
+        if (ev.success !== true) break
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'Retry finished, resuming.' } satisfies ContentBlock
@@ -925,7 +1001,9 @@ export class PiAcpSession {
         break
       }
 
+      case 'compaction_start':
       case 'auto_compaction_start': {
+        if (ev.reason === 'manual') break
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: {
@@ -936,7 +1014,18 @@ export class PiAcpSession {
         break
       }
 
+      case 'compaction_end':
       case 'auto_compaction_end': {
+        if (ev.reason === 'manual') break
+        if (ev.aborted === true) {
+          if (this.pendingTurn) this.pendingTurn.error = toPromptError('Compaction was cancelled.')
+          break
+        }
+        if (typeof ev.errorMessage === 'string' || ev.result === null) {
+          if (this.pendingTurn) this.pendingTurn.error = toPromptError(ev.errorMessage)
+          break
+        }
+        if (!ev.result) break
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: {
@@ -974,6 +1063,39 @@ export class PiAcpSession {
     }
   }
 
+  /**
+   * pi emits `tool_execution_start` before its `tool_call` hooks run, and its UI requests carry no
+   * tool call id. While a dialog is open, show started calls that have produced no output yet as
+   * `pending`, since one of them is likely waiting on that dialog. They resume as `in_progress`
+   * only on approval; after a decline pi ends the gated call, so it stays `pending` until then.
+   */
+  private async withToolCallsHeldForDialog(run: () => Promise<boolean>): Promise<void> {
+    this.openExtensionDialogs++
+    for (const toolCallId of this.toolCallsAwaitingOutput) {
+      if (this.currentToolCalls.get(toolCallId) !== 'in_progress') continue
+      this.toolCallsHeldByDialog.add(toolCallId)
+      this.setToolCallStatus(toolCallId, 'pending')
+    }
+
+    let approved = false
+    try {
+      approved = await run()
+    } finally {
+      this.openExtensionDialogs--
+      if (approved && this.openExtensionDialogs === 0) {
+        for (const toolCallId of this.toolCallsHeldByDialog) {
+          if (this.currentToolCalls.get(toolCallId) === 'pending') this.setToolCallStatus(toolCallId, 'in_progress')
+        }
+      }
+      if (this.openExtensionDialogs === 0) this.toolCallsHeldByDialog.clear()
+    }
+  }
+
+  private setToolCallStatus(toolCallId: string, status: 'pending' | 'in_progress'): void {
+    this.currentToolCalls.set(toolCallId, status)
+    this.emit({ sessionUpdate: 'tool_call_update', toolCallId, status })
+  }
+
   private async handleExtensionUiRequest(ev: PiRpcEvent): Promise<void> {
     const id = stringProp(ev, 'id')
     const method = stringProp(ev, 'method')
@@ -982,12 +1104,12 @@ export class PiAcpSession {
     }
 
     if (method === 'select') {
-      await this.handleExtensionSelect(ev, id)
+      await this.withToolCallsHeldForDialog(() => this.handleExtensionSelect(ev, id))
       return
     }
 
     if (method === 'confirm') {
-      await this.handleExtensionConfirm(ev, id)
+      await this.withToolCallsHeldForDialog(() => this.handleExtensionConfirm(ev, id))
       return
     }
 
@@ -1016,43 +1138,46 @@ export class PiAcpSession {
     await this.proc.sendExtensionUiResponse({ id, cancelled: true })
   }
 
-  private async handleExtensionSelect(ev: PiRpcEvent, id: string): Promise<void> {
+  private async handleExtensionSelect(ev: PiRpcEvent, id: string): Promise<boolean> {
     const rawOptions = ev.options
     const options = Array.isArray(rawOptions) ? rawOptions.map(option => String(option)) : []
     if (!options.length) {
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
-      return
+      return false
     }
 
     const permissionOptions: PermissionOption[] = options.map((name, index) => ({
       optionId: `${CHOICE_OPTION_PREFIX}${index}`,
       name,
-      kind: 'allow_once'
+      kind: toPermissionOptionKind(name)
     }))
 
     const selected = await this.requestExtensionPermission(id, ev, permissionOptions)
     if (selected === null) {
-      return
+      return false
     }
 
     const selectedOptionId = selected.outcome.outcome === 'selected' ? selected.outcome.optionId : null
     const index = selectedOptionId === null ? null : optionIndex(selectedOptionId)
     const value = index === null ? null : (options.at(index) ?? null)
     await this.proc.sendExtensionUiResponse(value === null ? { id, cancelled: true } : { id, value })
+    return index !== null && permissionOptions[index]?.kind === 'allow_once'
   }
 
-  private async handleExtensionConfirm(ev: PiRpcEvent, id: string): Promise<void> {
+  private async handleExtensionConfirm(ev: PiRpcEvent, id: string): Promise<boolean> {
     const selected = await this.requestExtensionPermission(id, ev, CONFIRM_PERMISSION_OPTIONS)
     if (selected === null) {
-      return
+      return false
     }
 
     if (selected.outcome.outcome === 'cancelled') {
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
-      return
+      return false
     }
 
-    await this.proc.sendExtensionUiResponse({ id, confirmed: selected.outcome.optionId === 'yes' })
+    const confirmed = selected.outcome.optionId === 'yes'
+    await this.proc.sendExtensionUiResponse({ id, confirmed })
+    return confirmed
   }
 
   private async requestExtensionPermission(
@@ -1111,18 +1236,20 @@ function optionIndex(optionId: string): number | null {
 }
 
 function formatAutoRetryMessage(ev: PiRpcEvent): string {
-  const attempt = Number((ev as any).attempt)
-  const maxAttempts = Number((ev as any).maxAttempts)
-  const delayMs = Number((ev as any).delayMs)
+  const attempt = Number(ev.attempt)
+  const maxAttempts = Number(ev.maxAttempts)
+  const delayMs = Number(ev.delayMs)
+  const reason = stringProp(ev, 'errorMessage')?.trim()
+  const suffix = reason ? ` ${reason}` : ''
 
   if (!Number.isFinite(attempt) || !Number.isFinite(maxAttempts) || !Number.isFinite(delayMs)) {
-    return 'Retrying...'
+    return `Retrying...${suffix}`
   }
 
   let delaySeconds = Math.round(delayMs / 1000)
   if (delayMs > 0 && delaySeconds === 0) delaySeconds = 1
 
-  return `Retrying (attempt ${attempt}/${maxAttempts}, waiting ${delaySeconds}s)...`
+  return `Retrying (attempt ${attempt}/${maxAttempts}, waiting ${delaySeconds}s)...${suffix}`
 }
 
 function toToolKind(toolName: string): ToolKind {
