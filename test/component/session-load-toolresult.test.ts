@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
@@ -23,11 +24,13 @@ test('PiAcpAgent: loadSession replays toolResult as tool_call + tool_call_update
             role: 'toolResult',
             toolCallId: 'call_1',
             toolName: 'bash',
+            args: { command: 'echo hello' },
             content: [{ type: 'text', text: 'hello from bash' }],
             isError: false
           }
         ]
       }),
+      getAvailableThinkingLevels: async () => ['medium'],
       getAvailableModels: async () => ({ models: [] }),
       getState: async () => ({ thinkingLevel: 'medium' })
     } as any
@@ -45,13 +48,78 @@ test('PiAcpAgent: loadSession replays toolResult as tool_call + tool_call_update
     const toolCall = updates.find(u => u?.sessionUpdate === 'tool_call')
     assert.ok(toolCall)
     assert.equal(toolCall.toolCallId, 'call_1')
-    assert.equal(toolCall.title, 'bash')
+    assert.equal(toolCall.title, 'echo hello')
+    assert.equal(toolCall.kind, 'execute')
+    assert.deepEqual(toolCall.content, [{ type: 'terminal', terminalId: 'call_1' }])
+    assert.deepEqual(toolCall._meta, { terminal_info: { terminal_id: 'call_1', cwd: '/tmp/project' } })
+    assert.equal(toolCall.rawOutput, undefined)
 
     const toolCallUpdate = updates.find(u => u?.sessionUpdate === 'tool_call_update')
     assert.ok(toolCallUpdate)
     assert.equal(toolCallUpdate.toolCallId, 'call_1')
     assert.equal(toolCallUpdate.status, 'completed')
-    assert.equal(toolCallUpdate.content?.[0]?.content?.text, 'hello from bash')
+    assert.deepEqual(toolCallUpdate._meta, {
+      terminal_output: { terminal_id: 'call_1', data: 'hello from bash' },
+      terminal_exit: { terminal_id: 'call_1', exit_code: 0, signal: null }
+    })
+    assert.equal(toolCallUpdate.rawOutput, undefined)
+  } finally {
+    PiRpcProcess.spawn = originalSpawn
+  }
+})
+
+test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant toolCall with the same id', async () => {
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as any).spawn = async () => {
+    return {
+      onEvent: () => () => {},
+      getMessages: async () => ({
+        messages: [
+          {
+            role: 'assistant',
+            content: [
+              { type: 'toolCall', id: 'call_bash', name: 'bash', arguments: { command: 'ls -la' } },
+              { type: 'toolCall', id: 'call_read', name: 'read', arguments: { path: 'README.md' } }
+            ]
+          },
+          {
+            role: 'toolResult',
+            toolCallId: 'call_bash',
+            toolName: 'bash',
+            content: [{ type: 'text', text: 'x' }],
+            isError: true
+          },
+          {
+            role: 'toolResult',
+            toolCallId: 'call_read',
+            toolName: 'read',
+            content: [{ type: 'text', text: 'y' }],
+            isError: false
+          }
+        ]
+      }),
+      getAvailableThinkingLevels: async () => ['medium'],
+      getAvailableModels: async () => ({ models: [] }),
+      getState: async () => ({ thinkingLevel: 'medium' })
+    } as any
+  }
+
+  try {
+    const conn = new FakeAgentSideConnection()
+    const agent = new PiAcpAgent(asAgentConn(conn))
+    ;(agent as any).store = new FakeStore()
+
+    await agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] } as any)
+
+    const calls = conn.updates.map(u => (u as any).update).filter(u => u?.sessionUpdate === 'tool_call')
+    const bash = calls.find(u => u.toolCallId === 'call_bash')
+    assert.equal(bash.title, 'ls -la')
+    assert.deepEqual(bash.rawInput, { command: 'ls -la' })
+    assert.equal(bash.status, 'failed')
+    const read = calls.find(u => u.toolCallId === 'call_read')
+    assert.deepEqual(read.rawInput, { path: 'README.md' })
+    assert.deepEqual(read.locations, [{ path: resolve('/tmp/project', 'README.md') }])
+    assert.equal(read.status, 'completed')
   } finally {
     PiRpcProcess.spawn = originalSpawn
   }

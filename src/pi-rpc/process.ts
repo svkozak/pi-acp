@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { StringDecoder } from 'node:string_decoder'
+import crossSpawn from 'cross-spawn'
 import { getPiCommand, shouldUseShellForPiCommand } from './command.js'
 
 export class PiRpcSpawnError extends Error {
@@ -35,7 +36,8 @@ type PiRpcCommand =
   | { type: 'get_available_models'; id?: string }
   | { type: 'set_model'; id?: string; provider: string; modelId: string }
   // Thinking
-  | { type: 'set_thinking_level'; id?: string; level: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' }
+  | { type: 'get_available_thinking_levels'; id?: string }
+  | { type: 'set_thinking_level'; id?: string; level: string }
   // Modes
   | { type: 'set_follow_up_mode'; id?: string; mode: 'all' | 'one-at-a-time' }
   | { type: 'set_steering_mode'; id?: string; mode: 'all' | 'one-at-a-time' }
@@ -61,7 +63,41 @@ type PiRpcResponse = {
   error?: string
 }
 
+type PiExtensionUiResponse =
+  | { id: string; value: string }
+  | { id: string; confirmed: boolean }
+  | { id: string; cancelled: true }
+
 export type PiRpcEvent = Record<string, unknown>
+
+export type PiPromptDisposition = 'started' | 'queued' | 'handled'
+
+/** Maximum wait for an auxiliary context-usage update. */
+export const SESSION_STATS_TIMEOUT_MS = 1_000
+
+/**
+ * Shape of `stats.contextUsage` in pi's `get_session_stats` response.
+ * `tokens` is null while pi has no trustworthy token count (e.g. right after compaction).
+ */
+export type PiContextUsage = {
+  tokens?: number | null
+  contextWindow?: number | null
+}
+
+export type PiSessionStats = {
+  sessionId?: string
+  sessionFile?: string
+  totalMessages?: number
+  cost?: number
+  tokens?: {
+    input?: number
+    output?: number
+    cacheRead?: number
+    cacheWrite?: number
+    total?: number
+  }
+  contextUsage?: PiContextUsage | null
+}
 
 type SpawnParams = {
   cwd: string
@@ -76,6 +112,8 @@ export class PiRpcProcess {
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
   private readonly preludeLines: string[] = []
+  private terminalError: Error | null = null
+  private exitHandlers: Array<(error: Error) => void> = []
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
@@ -88,7 +126,7 @@ export class PiRpcProcess {
 
     const onLine = (line: string) => {
       if (line.endsWith('\r')) line = line.slice(0, -1)
-      if (!line.trim()) return
+      if (this.terminalError || !line.trim()) return
       let msg: any
       try {
         msg = JSON.parse(line)
@@ -102,14 +140,10 @@ export class PiRpcProcess {
 
       if (msg?.type === 'response') {
         const id = typeof msg.id === 'string' ? msg.id : undefined
-        if (id) {
-          const pending = this.pending.get(id)
-          if (pending) {
-            this.pending.delete(id)
-            pending.resolve(msg as PiRpcResponse)
-            return
-          }
-        }
+        // `resolve` removes the pending entry. Responses for unknown or already timed-out
+        // ids are dropped: a response is never a pi event, so it must not be broadcast.
+        if (id !== undefined) this.pending.get(id)?.resolve(msg as PiRpcResponse)
+        return
       }
 
       for (const h of this.eventHandlers) h(msg as PiRpcEvent)
@@ -130,15 +164,10 @@ export class PiRpcProcess {
     })
 
     child.on('exit', (code, signal) => {
-      const err = new Error(`pi process exited (code=${code}, signal=${signal})`)
-      for (const [, p] of this.pending) p.reject(err)
-      this.pending.clear()
+      this.finish(new Error(`pi process exited (code=${code}, signal=${signal})`))
     })
-
-    child.on('error', err => {
-      for (const [, p] of this.pending) p.reject(err)
-      this.pending.clear()
-    })
+    child.on('error', err => this.finish(err))
+    child.stdin.on('error', err => this.finish(err))
   }
 
   static async spawn(params: SpawnParams): Promise<PiRpcProcess> {
@@ -152,12 +181,13 @@ export class PiRpcProcess {
     const args = ['--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
 
-    const child = spawn(cmd, args, {
+    // Windows cmd launchers need shell escaping; direct executables use native argv.
+    const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
+    const child = start(cmd, args, {
       cwd: params.cwd,
       stdio: 'pipe',
-      env: process.env,
-      shell: shouldUseShellForPiCommand(cmd)
-    })
+      env: process.env
+    }) as ChildProcessWithoutNullStreams
 
     // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a
     // deterministic error instead of later EPIPE/internal-error noise.
@@ -227,7 +257,26 @@ export class PiRpcProcess {
     }
   }
 
+  onExit(handler: (error: Error) => void): () => void {
+    if (this.terminalError) handler(this.terminalError)
+    else this.exitHandlers.push(handler)
+    return () => {
+      this.exitHandlers = this.exitHandlers.filter(h => h !== handler)
+    }
+  }
+
+  private finish(error: Error): void {
+    if (this.terminalError) return
+    this.terminalError = error
+    for (const pending of this.pending.values()) pending.reject(error)
+    this.pending.clear()
+    for (const handler of this.exitHandlers) handler(error)
+    this.exitHandlers = []
+    this.eventHandlers = []
+  }
+
   dispose(signal: NodeJS.Signals | number = 'SIGTERM'): void {
+    this.finish(new Error('pi process disposed'))
     if (this.child.killed) return
     try {
       this.child.kill(signal as any)
@@ -245,9 +294,12 @@ export class PiRpcProcess {
     return lines
   }
 
-  async prompt(message: string, images: unknown[] = []): Promise<void> {
+  async prompt(message: string, images: unknown[] = []): Promise<PiPromptDisposition | undefined> {
     const res = await this.request({ type: 'prompt', message, images })
     if (!res.success) throw new Error(`pi prompt failed: ${res.error ?? JSON.stringify(res.data)}`)
+    const disposition =
+      res.data && typeof res.data === 'object' && 'disposition' in res.data ? res.data.disposition : undefined
+    return disposition === 'started' || disposition === 'queued' || disposition === 'handled' ? disposition : undefined
   }
 
   async abort(): Promise<void> {
@@ -273,7 +325,23 @@ export class PiRpcProcess {
     return res.data
   }
 
-  async setThinkingLevel(level: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'): Promise<void> {
+  async getAvailableThinkingLevels(): Promise<string[]> {
+    const res = await this.request({ type: 'get_available_thinking_levels' })
+    if (!res.success)
+      throw new Error(`pi get_available_thinking_levels failed: ${res.error ?? JSON.stringify(res.data)}`)
+    const data = res.data
+    const levels = data && typeof data === 'object' && 'levels' in data ? data.levels : undefined
+    if (
+      !Array.isArray(levels) ||
+      levels.length === 0 ||
+      !levels.every(level => typeof level === 'string' && level.length > 0)
+    ) {
+      throw new Error('pi get_available_thinking_levels returned invalid levels')
+    }
+    return levels
+  }
+
+  async setThinkingLevel(level: string): Promise<void> {
     const res = await this.request({ type: 'set_thinking_level', level })
     if (!res.success) throw new Error(`pi set_thinking_level failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
@@ -299,10 +367,10 @@ export class PiRpcProcess {
     if (!res.success) throw new Error(`pi set_auto_compaction failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
 
-  async getSessionStats(): Promise<unknown> {
-    const res = await this.request({ type: 'get_session_stats' })
+  async getSessionStats(timeoutMs?: number): Promise<PiSessionStats> {
+    const res = await this.request({ type: 'get_session_stats' }, { timeoutMs })
     if (!res.success) throw new Error(`pi get_session_stats failed: ${res.error ?? JSON.stringify(res.data)}`)
-    return res.data
+    return (res.data ?? {}) as PiSessionStats
   }
 
   async setSessionName(name: string): Promise<void> {
@@ -334,25 +402,72 @@ export class PiRpcProcess {
     return res.data
   }
 
-  private request(cmd: PiRpcCommand): Promise<PiRpcResponse> {
+  async sendExtensionUiResponse(response: PiExtensionUiResponse): Promise<void> {
+    await this.writeLine(`${JSON.stringify({ type: 'extension_ui_response', ...response })}\n`)
+  }
+
+  private request(cmd: PiRpcCommand, opts?: { timeoutMs?: number }): Promise<PiRpcResponse> {
     const id = crypto.randomUUID()
     const withId = { ...cmd, id }
+    const timeoutMs = opts?.timeoutMs
 
-    const line = JSON.stringify(withId) + '\n'
+    const line = `${JSON.stringify(withId)}\n`
 
     return new Promise<PiRpcResponse>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject })
+      let timer: ReturnType<typeof setTimeout> | undefined
 
+      // Returns false when the id was already dropped (e.g. by the timeout), so the
+      // caller can avoid settling the promise twice.
+      const drop = (): boolean => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        return this.pending.delete(id)
+      }
+
+      this.pending.set(id, {
+        resolve: res => {
+          drop()
+          resolve(res)
+        },
+        reject: error => {
+          drop()
+          reject(error)
+        }
+      })
+
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          timer = undefined
+          if (!this.pending.delete(id)) return
+          reject(new Error(`pi ${cmd.type} timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+        // Never let an auxiliary request keep the event loop alive.
+        timer.unref?.()
+      }
+
+      void this.writeLine(line).catch(error => {
+        if (!drop()) return
+        reject(error)
+      })
+    })
+  }
+
+  private writeLine(line: string): Promise<void> {
+    if (this.terminalError) return Promise.reject(this.terminalError)
+    return new Promise<void>((resolve, reject) => {
       try {
-        this.child.stdin.write(line, err => {
-          if (err) {
-            this.pending.delete(id)
-            reject(err)
+        this.child.stdin.write(line, error => {
+          if (error) {
+            reject(error)
+            return
           }
+
+          resolve()
         })
-      } catch (e) {
-        this.pending.delete(id)
-        reject(e)
+      } catch (error: unknown) {
+        reject(error)
       }
     })
   }

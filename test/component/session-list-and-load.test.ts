@@ -10,7 +10,7 @@ import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
 // We mock PiRpcProcess.spawn so loadSession doesn't actually spawn `pi`.
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 
-test('PiAcpAgent: unstable_listSessions lists pi sessions and loadSession replays history', async () => {
+test('PiAcpAgent: listSessions lists pi sessions and loadSession replays history', async () => {
   // Create a fake PI_CODING_AGENT_DIR with one session.
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
   const sessionsDir = join(root, 'sessions', '--tmp--project--')
@@ -62,7 +62,7 @@ test('PiAcpAgent: unstable_listSessions lists pi sessions and loadSession replay
     const agent = new PiAcpAgent(asAgentConn(conn))
 
     // 1) list sessions
-    const listed = await agent.unstable_listSessions({ cwd: null, cursor: null, _meta: null } as any)
+    const listed = await agent.listSessions({ cwd: null, cursor: null, _meta: null } as any)
     assert.ok(listed.sessions.length >= 1)
 
     const s = listed.sessions.find(x => x.sessionId === 'sess-1')
@@ -88,6 +88,8 @@ test('PiAcpAgent: unstable_listSessions lists pi sessions and loadSession replay
             { role: 'assistant', content: [{ type: 'text', text: 'Hi there!' }] }
           ]
         }),
+        getAvailableThinkingLevels: async () => ['medium'],
+        getSessionStats: async () => ({ contextUsage: { tokens: 12_345, contextWindow: 200_000 } }),
         getAvailableModels: async () => ({ models: [] }),
         getState: async () => ({ thinkingLevel: 'medium' })
       } as any
@@ -104,6 +106,19 @@ test('PiAcpAgent: unstable_listSessions lists pi sessions and loadSession replay
 
       assert.ok(texts.some(t => t.kind === 'user_message_chunk' && t.text === 'Hello'))
       assert.ok(texts.some(t => t.kind === 'agent_message_chunk' && t.text === 'Hi there!'))
+
+      // loadSession schedules the usage publish after returning (client must know the sessionId first).
+      assert.equal(
+        conn.updates.some(u => (u as any).update?.sessionUpdate === 'usage_update'),
+        false
+      )
+      await new Promise(r => setTimeout(r, 0))
+      await new Promise(r => setTimeout(r, 0))
+
+      assert.deepEqual(
+        conn.updates.filter(u => (u as any).update?.sessionUpdate === 'usage_update'),
+        [{ sessionId: 'sess-1', update: { sessionUpdate: 'usage_update', used: 12_345, size: 200_000 } }]
+      )
     } finally {
       PiRpcProcess.spawn = originalSpawn
     }

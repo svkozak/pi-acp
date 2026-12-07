@@ -4,40 +4,63 @@ import {
   type AgentSideConnection,
   type AuthenticateRequest,
   type CancelNotification,
+  type CloseSessionRequest,
+  type CloseSessionResponse,
   type InitializeRequest,
   type InitializeResponse,
   type ListSessionsRequest,
   type ListSessionsResponse,
   type LoadSessionRequest,
   type LoadSessionResponse,
-  type ModelInfo,
   type NewSessionRequest,
   type PromptRequest,
   type PromptResponse,
+  type SessionConfigOption,
   type SessionInfo,
+  type SetSessionConfigOptionRequest,
+  type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
   type SetSessionModeResponse,
-  type StopReason
+  type DeleteSessionRequest,
+  type DeleteSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
-import { SessionManager } from './session.js'
+import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
-import { listPiSessions, findPiSessionFile } from './pi-sessions.js'
+import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
-import { promptToPiMessage } from './translate/prompt.js'
+import {
+  bashCommand,
+  bashExitCode,
+  bashResultText,
+  bashTerminalContent,
+  bashTerminalExitMeta,
+  bashTerminalInfoMeta,
+  bashTerminalOutputMeta,
+  isBashTool
+} from './translate/bash.js'
+import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
 import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
+import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
 import { join, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
+type AdvertisedModel = {
+  modelId: string
+  name: string
+  description?: string | null
+}
+
+const MODEL_CONFIG_ID = 'model'
+const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
 
 function builtinAvailableCommands(): AvailableCommand[] {
   return [
@@ -102,6 +125,7 @@ export class PiAcpAgent implements ACPAgent {
   private readonly conn: AgentSideConnection
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
+  private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
 
   dispose(): void {
     this.sessions.disposeAll()
@@ -134,6 +158,86 @@ export class PiAcpAgent implements ACPAgent {
     this.store.delete(sessionId)
   }
 
+  private findStoredSession(sessionId: string): { cwd: string; sessionFile: string } | null {
+    const stored = this.store.get(sessionId)
+    if (stored?.cwd && stored?.sessionFile) {
+      return { cwd: stored.cwd, sessionFile: stored.sessionFile }
+    }
+
+    const piSession = findPiSession(sessionId)
+    if (!piSession) return null
+
+    this.store.upsert({
+      sessionId,
+      cwd: piSession.cwd,
+      sessionFile: piSession.sessionFile
+    })
+
+    return {
+      cwd: piSession.cwd,
+      sessionFile: piSession.sessionFile
+    }
+  }
+
+  private async restoreSession(
+    sessionId: string,
+    opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers'] }
+  ): Promise<PiAcpSession> {
+    const existing = this.sessions.maybeGet(sessionId)
+    if (existing) return existing
+
+    const inFlight = this.restoringSessions.get(sessionId)
+    if (inFlight) return inFlight
+
+    const restorePromise = (async () => {
+      const stored = this.findStoredSession(sessionId)
+      if (!stored) {
+        throw RequestError.invalidParams(`Unknown sessionId: ${sessionId}`)
+      }
+
+      const cwd = opts?.cwd ?? stored.cwd
+
+      let proc: PiRpcProcess
+      try {
+        proc = await PiRpcProcess.spawn({
+          cwd,
+          sessionPath: stored.sessionFile,
+          piCommand: process.env.PI_ACP_PI_COMMAND
+        })
+      } catch (e: any) {
+        if (e?.name === 'PiRpcSpawnError') {
+          throw RequestError.internalError({ code: e?.code }, String(e?.message ?? e))
+        }
+        throw e
+      }
+
+      const fileCommands = loadSlashCommands(cwd)
+      const session = this.sessions.getOrCreate(sessionId, {
+        cwd,
+        mcpServers: opts?.mcpServers ?? [],
+        conn: this.conn,
+        proc,
+        fileCommands
+      })
+
+      this.lastSessionCwd = cwd
+      this.store.upsert({ sessionId, cwd, sessionFile: stored.sessionFile })
+
+      const title = readPiSessionTitle(stored.sessionFile)
+      if (title) await session.publishTitle(title, null)
+
+      return session
+    })()
+
+    this.restoringSessions.set(sessionId, restorePromise)
+
+    try {
+      return await restorePromise
+    } finally {
+      this.restoringSessions.delete(sessionId)
+    }
+  }
+
   async initialize(params: InitializeRequest): Promise<InitializeResponse> {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
@@ -162,7 +266,9 @@ export class PiAcpAgent implements ACPAgent {
         sessionCapabilities: {
           // **UNSTABLE** ACP capability used by Zed's codex-acp adapter.
           // Enables a native session picker in clients that support it.
-          list: {}
+          list: {},
+          close: {},
+          delete: {}
         }
       }
     }
@@ -245,8 +351,15 @@ export class PiAcpAgent implements ACPAgent {
       )
     }
 
-    const models = await getModelState(session.proc, { state, availableModels })
-    const thinking = await getThinkingState(session.proc, { state })
+    let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
+    try {
+      if (stateErr) throw stateErr
+      configuration = await getSessionConfiguration(session.proc, { state, availableModels })
+    } catch (err) {
+      this.cleanupFailedNewSession(session.sessionId, state)
+      throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
+    }
+    const { configOptions, models, modes } = configuration
 
     const quietStartup = getQuietStartup(params.cwd)
     const updateNotice = buildUpdateNotice()
@@ -263,20 +376,13 @@ export class PiAcpAgent implements ACPAgent {
           updateNotice
         })
 
-    if (preludeText)
-      session.setStartupInfo(preludeText)
-
-      // Policy: within a single ACP connection (one client window), keep only one live pi subprocess.
-      // This avoids leaking subprocesses when clients start new sessions but don't explicitly close old ones.
-      // It does NOT affect other client windows because they run in separate agent processes.
-      //
-      // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    if (preludeText) session.setStartupInfo(preludeText)
 
     const response = {
       sessionId: session.sessionId,
+      configOptions,
       models,
-      modes: thinking,
+      modes,
       _meta: {
         piAcp: {
           startupInfo: preludeText || null
@@ -293,6 +399,10 @@ export class PiAcpAgent implements ACPAgent {
     // So we must send this *after* the session/new response has been delivered.
     setTimeout(() => {
       void (async () => {
+        // Publish real context usage now that the client knows the sessionId (clients ignore
+        // notifications for unknown sessions), so the window size is correct before the first prompt.
+        await session.publishContextUsage()
+
         try {
           const pi = (await session.proc.getCommands()) as any
           const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
@@ -332,7 +442,15 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async prompt(params: PromptRequest): Promise<PromptResponse> {
-    const session = this.sessions.get(params.sessionId)
+    try {
+      return await this.runPrompt(params)
+    } catch (error) {
+      throw toPromptError(error)
+    }
+  }
+
+  private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
+    const session = await this.restoreSession(params.sessionId)
 
     const { message, images } = promptToPiMessage(params.prompt)
 
@@ -372,7 +490,7 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (cmd === 'session') {
-        const stats = (await session.proc.getSessionStats()) as any
+        const stats = await session.proc.getSessionStats()
 
         const lines: string[] = []
         if (stats?.sessionId) lines.push(`Session: ${stats.sessionId}`)
@@ -420,7 +538,7 @@ export class PiAcpAgent implements ACPAgent {
         }
 
         try {
-          await session.proc.setSessionName(name)
+          await session.setSessionName(name)
         } catch (e: any) {
           const msg = String(e?.message ?? e)
           const hint = /set_session_name/i.test(msg)
@@ -436,15 +554,6 @@ export class PiAcpAgent implements ACPAgent {
           })
           return { stopReason: 'end_turn' }
         }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'session_info_update',
-            title: name,
-            updatedAt: new Date().toISOString()
-          }
-        })
 
         await this.conn.sessionUpdate({
           sessionId: session.sessionId,
@@ -778,22 +887,21 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    const result = await session.prompt(message, images)
+    return { stopReason: await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined) }
+  }
 
-    // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
-    // unless we know this was a cancellation.
-    const stopReason: StopReason =
-      result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
-
-    return { stopReason }
+  async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    this.sessions.close(params.sessionId)
+    return {}
   }
 
   async cancel(params: CancelNotification): Promise<void> {
-    const session = this.sessions.get(params.sessionId)
+    const session = this.sessions.maybeGet(params.sessionId)
+    if (!session) return
     await session.cancel()
   }
 
-  async unstable_listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
+  async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
     // ACP: filter by cwd if provided.
     // Zed currently sends `{}` (no cwd), so we default to the last session cwd to
     // emulate pi's `/resume` picker (project-scoped).
@@ -834,55 +942,40 @@ export class PiAcpAgent implements ACPAgent {
 
     this.lastSessionCwd = params.cwd
 
-    // MVP: ignore mcpServers.
-    // Prefer ACP-created mapping first (fast path), otherwise scan pi sessions dir.
-    const stored = this.store.get(params.sessionId)
-    const sessionFile = stored?.sessionFile ?? findPiSessionFile(params.sessionId)
-
-    if (!sessionFile) {
+    const stored = this.findStoredSession(params.sessionId)
+    if (!stored) {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
 
-    // Spawn pi and point it directly at the session file.
-    let proc: PiRpcProcess
-    try {
-      proc = await PiRpcProcess.spawn({
-        cwd: params.cwd,
-        sessionPath: sessionFile,
-        piCommand: process.env.PI_ACP_PI_COMMAND
-      })
-    } catch (e: any) {
-      if (e?.name === 'PiRpcSpawnError') {
-        throw RequestError.internalError({ code: e?.code }, String(e?.message ?? e))
-      }
-      throw e
-    }
-
-    const fileCommands = loadSlashCommands(params.cwd)
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
-
-    const session = this.sessions.getOrCreate(params.sessionId, {
+    const session = await this.restoreSession(params.sessionId, {
       cwd: params.cwd,
-      mcpServers: params.mcpServers,
-      conn: this.conn,
-      proc,
-      fileCommands
+      mcpServers: params.mcpServers
     })
-
-    // Policy: within a single ACP connection (one Zed window), keep only one live pi subprocess.
-    // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    const proc = session.proc
+    let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
+    try {
+      configuration = await getSessionConfiguration(proc)
+    } catch (err) {
+      this.sessions.close(session.sessionId)
+      throw err
+    }
+    const { configOptions, models, modes } = configuration
+    const fileCommands = loadSlashCommands(params.cwd)
 
     // (Optional) ensure mapping stays fresh.
     this.store.upsert({
       sessionId: params.sessionId,
       cwd: params.cwd,
-      sessionFile
+      sessionFile: stored.sessionFile
     })
 
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
+    // A toolResult message carries only the output; the call's arguments live on the assistant
+    // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
+    const toolInputs = new Map<string, unknown>()
 
     for (const m of messages) {
       const role = String(m?.role ?? '')
@@ -901,6 +994,11 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       if (role === 'assistant') {
+        for (const block of Array.isArray(m?.content) ? m.content : []) {
+          if (block?.type === 'toolCall' && typeof block.id === 'string') {
+            toolInputs.set(block.id, block.arguments)
+          }
+        }
         const text = normalizePiAssistantText(m?.content)
         if (text) {
           await this.conn.sessionUpdate({
@@ -916,7 +1014,40 @@ export class PiAcpAgent implements ACPAgent {
       if (role === 'toolResult') {
         const toolName = String((m as any)?.toolName ?? 'tool')
         const toolCallId = String((m as any)?.toolCallId ?? crypto.randomUUID())
+        const toolInput = toolInputs.get(toolCallId)
         const isError = Boolean((m as any)?.isError)
+        const isBash = isBashTool(toolName)
+
+        if (isBash) {
+          const text = bashResultText(m)
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'tool_call',
+              toolCallId,
+              title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
+              kind: 'execute',
+              status: isError ? 'failed' : 'completed',
+              rawInput: toolInput ?? null,
+              content: bashTerminalContent(toolCallId),
+              _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
+            }
+          })
+
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: isError ? 'failed' : 'completed',
+              _meta: {
+                ...(text ? bashTerminalOutputMeta(toolCallId, text) : {}),
+                ...bashTerminalExitMeta(toolCallId, bashExitCode(m, isError))
+              }
+            }
+          })
+          continue
+        }
 
         // Create a synthetic ACP tool call to render historic tool usage.
         await this.conn.sessionUpdate({
@@ -925,9 +1056,10 @@ export class PiAcpAgent implements ACPAgent {
             sessionUpdate: 'tool_call',
             toolCallId,
             title: toolName,
-            kind: toolName === 'read' ? 'read' : toolName === 'write' || toolName === 'edit' ? 'edit' : 'other',
-            status: 'completed',
-            rawInput: null,
+            kind: toToolKind(toolName),
+            status: isError ? 'failed' : 'completed',
+            locations: toToolCallLocations(toolInput, params.cwd),
+            rawInput: toolInput ?? null,
             rawOutput: m
           }
         })
@@ -946,12 +1078,10 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    const models = await getModelState(proc)
-    const thinking = await getThinkingState(proc)
-
     const response = {
+      configOptions,
       models,
-      modes: thinking,
+      modes,
       _meta: {
         piAcp: {
           startupInfo: null
@@ -962,6 +1092,8 @@ export class PiAcpAgent implements ACPAgent {
     // Advertise slash commands after the response so the client knows the session exists.
     setTimeout(() => {
       void (async () => {
+        await session.publishContextUsage()
+
         try {
           const pi = (await proc.getCommands()) as any
           const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
@@ -994,65 +1126,81 @@ export class PiAcpAgent implements ACPAgent {
     return response
   }
 
-  async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
-    const session = this.sessions.get(params.sessionId)
+  async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+    const stored = this.store.get(params.sessionId)
+    const piSession = findPiSession(params.sessionId)
 
-    // Accept either:
-    //  - "provider/model" (preferred, matches how we advertise)
-    //  - "model" (fallback, we try to resolve via available models)
-    let provider: string | null = null
-    let modelId: string | null = null
-
-    if (params.modelId.includes('/')) {
-      const [p, ...rest] = params.modelId.split('/')
-      provider = p
-      modelId = rest.join('/')
-    } else {
-      modelId = params.modelId
+    // Per ACP session/delete semantics, deleting a session that does not
+    // exist (or is already gone) should succeed idempotently.
+    // https://agentclientprotocol.com/protocol/v2/session-delete#semantics
+    if (!stored && !piSession) {
+      return {}
     }
 
-    if (!provider) {
-      const data = (await session.proc.getAvailableModels()) as any
-      const models: any[] = Array.isArray(data?.models) ? data.models : []
-      const found = models.find(m => String(m?.id) === modelId)
-      if (found) {
-        provider = String(found.provider)
-        modelId = String(found.id)
+    const sessionFile = stored?.sessionFile ?? piSession?.sessionFile
+
+    if (sessionFile) {
+      try {
+        if (existsSync(sessionFile)) unlinkSync(sessionFile)
+      } catch {
+        // best-effort cleanup
       }
     }
 
-    if (!provider || !modelId) {
-      throw RequestError.invalidParams(`Unknown modelId: ${params.modelId}`)
-    }
+    this.store.delete(params.sessionId)
 
-    await session.proc.setModel(provider, modelId)
+    return {}
+  }
+
+  async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
+    const session = await this.restoreSession(params.sessionId)
+    await setSessionModel(session.proc, params.modelId)
+    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    await session.publishContextUsage()
   }
 
   async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
-    const session = this.sessions.get(params.sessionId)
+    const session = await this.restoreSession(params.sessionId)
 
-    const mode = String(params.modeId)
-    if (!isThinkingLevel(mode)) {
-      throw RequestError.invalidParams(`Unknown modeId: ${mode}`)
+    const mode = params.modeId
+    if (typeof mode !== 'string' || mode.length === 0) {
+      throw RequestError.invalidParams('Expected nonempty string modeId')
     }
 
     await session.proc.setThinkingLevel(mode)
 
-    // Let the client know the current mode changed (keeps the dropdown in sync).
-    void this.conn.sessionUpdate({
-      sessionId: session.sessionId,
-      update: {
-        sessionUpdate: 'current_mode_update',
-        currentModeId: mode
-      }
-    })
+    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
 
     return {}
   }
-}
 
-function isThinkingLevel(x: string): x is ThinkingLevel {
-  return x === 'off' || x === 'minimal' || x === 'low' || x === 'medium' || x === 'high' || x === 'xhigh'
+  async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
+    const session = await this.restoreSession(params.sessionId)
+    const configId = String(params.configId)
+    let modelChanged = false
+
+    if (typeof params.value !== 'string') {
+      throw RequestError.invalidParams(`Expected string value for config option: ${configId}`)
+    }
+
+    if (configId === MODEL_CONFIG_ID) {
+      await setSessionModel(session.proc, params.value)
+      modelChanged = true
+    } else if (configId === THOUGHT_LEVEL_CONFIG_ID) {
+      if (params.value.length === 0) {
+        throw RequestError.invalidParams('Expected nonempty thinking level')
+      }
+
+      await session.proc.setThinkingLevel(params.value)
+    } else {
+      throw RequestError.invalidParams(`Unknown config option: ${configId}`)
+    }
+
+    const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    // A different model can mean a different context window; refresh it immediately.
+    if (modelChanged) await session.publishContextUsage()
+    return { configOptions }
+  }
 }
 
 async function getThinkingState(
@@ -1066,23 +1214,13 @@ async function getThinkingState(
   }>
   currentModeId: string
 }> {
-  // Ask pi for current thinking level.
-  let current: ThinkingLevel = 'medium'
-
-  const state =
-    pre?.state ??
-    (await (async () => {
-      try {
-        return (await proc.getState()) as any
-      } catch {
-        return null
-      }
-    })())
-
-  const tl = typeof state?.thinkingLevel === 'string' ? state.thinkingLevel : null
-  if (tl && isThinkingLevel(tl)) current = tl
-
-  const available: ThinkingLevel[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh']
+  const state = pre?.state ?? (await proc.getState())
+  const available = await proc.getAvailableThinkingLevels()
+  const current: unknown =
+    state && typeof state === 'object' && 'thinkingLevel' in state ? state.thinkingLevel : undefined
+  if (typeof current !== 'string' || current.length === 0 || !available.includes(current)) {
+    throw new Error('pi returned a thinking level absent from available levels')
+  }
 
   return {
     currentModeId: current,
@@ -1094,15 +1232,92 @@ async function getThinkingState(
   }
 }
 
+async function getSessionConfiguration(
+  proc: PiRpcProcess,
+  pre?: { state?: any | null; availableModels?: any | null }
+): Promise<{
+  configOptions: SessionConfigOption[]
+  models: {
+    availableModels: AdvertisedModel[]
+    currentModelId: string
+  } | null
+  modes: {
+    availableModes: Array<{
+      id: string
+      name: string
+      description?: string | null
+    }>
+    currentModeId: string
+  }
+}> {
+  const state = pre?.state ?? (await proc.getState())
+  const [models, modes] = await Promise.all([getModelState(proc, { ...pre, state }), getThinkingState(proc, { state })])
+
+  return {
+    configOptions: buildConfigOptions({ models, modes }),
+    models,
+    modes
+  }
+}
+
+function buildConfigOptions(state: {
+  models: {
+    availableModels: AdvertisedModel[]
+    currentModelId: string
+  } | null
+  modes: {
+    availableModes: Array<{
+      id: string
+      name: string
+      description?: string | null
+    }>
+    currentModeId: string
+  }
+}): SessionConfigOption[] {
+  const configOptions: SessionConfigOption[] = [
+    {
+      type: 'select',
+      id: THOUGHT_LEVEL_CONFIG_ID,
+      category: 'thought_level',
+      name: 'Thinking',
+      description: 'Set the reasoning effort for this session',
+      currentValue: state.modes.currentModeId,
+      options: state.modes.availableModes.map(mode => ({
+        value: mode.id,
+        name: mode.name,
+        description: mode.description ?? null
+      }))
+    }
+  ]
+
+  if (state.models?.availableModels.length) {
+    configOptions.unshift({
+      type: 'select',
+      id: MODEL_CONFIG_ID,
+      category: 'model',
+      name: 'Model',
+      description: 'Select the model for this session',
+      currentValue: state.models.currentModelId,
+      options: state.models.availableModels.map(model => ({
+        value: model.modelId,
+        name: model.name,
+        description: model.description ?? null
+      }))
+    })
+  }
+
+  return configOptions
+}
+
 async function getModelState(
   proc: PiRpcProcess,
   pre?: { state?: any | null; availableModels?: any | null }
 ): Promise<{
-  availableModels: ModelInfo[]
+  availableModels: AdvertisedModel[]
   currentModelId: string
 } | null> {
   // Ask pi for available models.
-  let availableModels: ModelInfo[] = []
+  let availableModels: AdvertisedModel[] = []
 
   const data =
     pre?.availableModels ??
@@ -1126,9 +1341,9 @@ async function getModelState(
         modelId: `${provider}/${id}`,
         name: `${provider}/${name}`,
         description: null
-      } satisfies ModelInfo
+      } satisfies AdvertisedModel
     })
-    .filter(Boolean) as ModelInfo[]
+    .filter(Boolean) as AdvertisedModel[]
 
   // Ask pi what model is currently active.
   let currentModelId: string | null = null
@@ -1157,8 +1372,62 @@ async function getModelState(
 
   return {
     availableModels,
-    currentModelId
+    currentModelId: currentModelId ?? availableModels[0]?.modelId ?? 'default'
   }
+}
+
+async function emitConfigOptionsUpdate(
+  conn: AgentSideConnection,
+  sessionId: string,
+  proc: PiRpcProcess
+): Promise<SessionConfigOption[]> {
+  const { configOptions, modes } = await getSessionConfiguration(proc)
+
+  await conn.sessionUpdate({
+    sessionId,
+    update: { sessionUpdate: 'current_mode_update', currentModeId: modes.currentModeId }
+  })
+  await conn.sessionUpdate({
+    sessionId,
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions
+    }
+  })
+
+  return configOptions
+}
+
+async function setSessionModel(proc: PiRpcProcess, requestedModelId: string): Promise<void> {
+  // Accept either:
+  //  - "provider/model" (preferred, matches how we advertise)
+  //  - "model" (fallback, resolve via available models)
+  let provider: string | null = null
+  let modelId: string | null = null
+
+  if (requestedModelId.includes('/')) {
+    const [candidateProvider, ...rest] = requestedModelId.split('/')
+    provider = candidateProvider
+    modelId = rest.join('/')
+  } else {
+    modelId = requestedModelId
+  }
+
+  if (!provider) {
+    const data = (await proc.getAvailableModels()) as any
+    const models: any[] = Array.isArray(data?.models) ? data.models : []
+    const found = models.find(m => String(m?.id) === modelId)
+    if (found) {
+      provider = String(found.provider)
+      modelId = String(found.id)
+    }
+  }
+
+  if (!provider || !modelId) {
+    throw RequestError.invalidParams(`Unknown modelId: ${requestedModelId}`)
+  }
+
+  await proc.setModel(provider, modelId)
 }
 
 function isSemver(v: string): boolean {
@@ -1340,22 +1609,23 @@ function buildStartupInfo(opts: {
     // ignore
   }
 
-  // Also show npm packages from pi settings (best-effort)
-  try {
-    const settingsPath = join(process.env.HOME ?? '', '.pi', 'agent', 'settings.json')
-    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as any
-    const pkgs: string[] = Array.isArray(settings?.packages) ? settings.packages : []
-    for (const pkg of pkgs) {
-      const s = String(pkg)
-      if (s.startsWith('npm:')) {
-        // Render a two-line bullet structure using markdown indentation.
-        extItems.push(`${s}\n  - index.ts`)
-      } else {
-        extItems.push(s)
+  // Also show npm packages from pi settings (global + project)
+  const settingsPaths = [join(getAgentDir(), 'settings.json'), join(opts.cwd, '.pi', 'settings.json')]
+  for (const settingsPath of settingsPaths) {
+    try {
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as any
+      const pkgs: string[] = Array.isArray(settings?.packages) ? settings.packages : []
+      for (const pkg of pkgs) {
+        const s = String(pkg)
+        if (s.startsWith('npm:')) {
+          extItems.push(`${s}\n  - index.ts`)
+        } else {
+          extItems.push(s)
+        }
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
 
   addSection('Extensions', extItems)

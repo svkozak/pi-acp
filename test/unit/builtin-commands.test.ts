@@ -5,6 +5,9 @@ import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpe
 
 class FakeSessions {
   constructor(private readonly session: any) {}
+  maybeGet(_id: string) {
+    return this.session
+  }
   get(_id: string) {
     return this.session
   }
@@ -39,7 +42,18 @@ test('PiAcpAgent: /name sets session display name adapter-side', async () => {
   }
 
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions({ sessionId: 's1', proc, fileCommands: [] }) as any
+  ;(agent as any).sessions = new FakeSessions({
+    sessionId: 's1',
+    proc,
+    fileCommands: [],
+    async setSessionName(name: string) {
+      await proc.setSessionName(name)
+      await conn.sessionUpdate({
+        sessionId: 's1',
+        update: { sessionUpdate: 'session_info_update', title: name }
+      } as any)
+    }
+  }) as any
 
   const res = await agent.prompt({
     sessionId: 's1',
