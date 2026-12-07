@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { resolve } from 'node:path'
 
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
@@ -81,9 +82,20 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
               { type: 'toolCall', id: 'call_read', name: 'read', arguments: { path: 'README.md' } }
             ]
           },
-          // pi's toolResult carries only the output, not the call's arguments.
-          { role: 'toolResult', toolCallId: 'call_bash', toolName: 'bash', content: [{ type: 'text', text: 'x' }], isError: true },
-          { role: 'toolResult', toolCallId: 'call_read', toolName: 'read', content: [{ type: 'text', text: 'y' }], isError: false }
+          {
+            role: 'toolResult',
+            toolCallId: 'call_bash',
+            toolName: 'bash',
+            content: [{ type: 'text', text: 'x' }],
+            isError: true
+          },
+          {
+            role: 'toolResult',
+            toolCallId: 'call_read',
+            toolName: 'read',
+            content: [{ type: 'text', text: 'y' }],
+            isError: false
+          }
         ]
       }),
       getAvailableThinkingLevels: async () => ['medium'],
@@ -106,6 +118,7 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
     assert.equal(bash.status, 'failed')
     const read = calls.find(u => u.toolCallId === 'call_read')
     assert.deepEqual(read.rawInput, { path: 'README.md' })
+    assert.deepEqual(read.locations, [{ path: resolve('/tmp/project', 'README.md') }])
     assert.equal(read.status, 'completed')
   } finally {
     PiRpcProcess.spawn = originalSpawn
