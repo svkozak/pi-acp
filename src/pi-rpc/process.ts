@@ -23,6 +23,22 @@ const ANSI_ESCAPE_REGEX = new RegExp(
   'g'
 )
 
+let stderrErrorsIgnored = false
+
+/** Best effort: a closed or broken adapter stderr must not take the adapter down. */
+function writeStderr(text: string): void {
+  if (!stderrErrorsIgnored) {
+    process.stderr.on('error', () => {})
+    stderrErrorsIgnored = true
+  }
+  if (process.stderr.destroyed || !process.stderr.writable) return
+  try {
+    process.stderr.write(text)
+  } catch {
+    // ignore
+  }
+}
+
 function stripAnsi(s: string): string {
   // Basic ANSI escape stripping (colors, cursor movement, etc.)
   return s.replace(ANSI_ESCAPE_REGEX, '')
@@ -118,6 +134,14 @@ export class PiRpcProcess {
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
 
+    // pi reports extension load failures and other diagnostics on stderr. Tag each line with
+    // pi's pid so output from concurrent sessions stays apart in the host's log.
+    const stderrTag = `[pi ${child.pid ?? '?'}]`
+    readline.createInterface({ input: child.stderr }).on('line', line => {
+      const cleaned = stripAnsi(line).trimEnd()
+      if (cleaned) writeStderr(`${stderrTag} ${cleaned}\n`)
+    })
+
     const rl = readline.createInterface({ input: child.stdout })
     rl.on('line', line => {
       if (this.terminalError || !line.trim()) return
@@ -126,14 +150,12 @@ export class PiRpcProcess {
         msg = JSON.parse(line)
       } catch {
         // pi may emit a human-readable prelude on stdout before NDJSON starts.
-        // Capture it so the ACP adapter can surface it on session start.
+        // Capture it so the ACP adapter can surface it on session start, and forward any
+        // non-JSON line to stderr, where ACP hosts record diagnostics.
         const cleaned = stripAnsi(String(line)).trimEnd()
         if (cleaned) {
           this.preludeLines.push(cleaned)
-          // Also route pi's real startup diagnostics to the adapter's stderr, which ACP hosts
-          // record; quietStartup still suppresses the synthetic banner in the conversation.
-          process.stderr.write(`${cleaned}
-`)
+          writeStderr(`${stderrTag} ${cleaned}\n`)
         }
         return
       }
@@ -210,12 +232,6 @@ export class PiRpcProcess {
 
       throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code, cause: e })
     }
-
-    child.stderr.on('data', (data: Buffer) => {
-      // pi writes extension load failures and other diagnostics to stderr: forward them to the
-      // adapter's stderr so the ACP host can capture them (they were dropped before).
-      process.stderr.write(data)
-    })
 
     const proc = new PiRpcProcess(child)
 
