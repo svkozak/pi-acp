@@ -45,6 +45,7 @@ type SessionCreateParams = {
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
 
 type PendingTurn = {
+  modelStarted: boolean
   title?: string
   error?: Error
   completionReason: 'end_turn' | 'max_tokens'
@@ -314,11 +315,6 @@ export class PiAcpSession {
   // and clients may hide progress if we ever downgrade back to `pending`.
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
 
-  // pi can emit multiple `turn_end` and `agent_end` events for a single user prompt
-  // when retry, compaction, or queued continuations run. The session-level prompt
-  // completes only when `agent_settled` is emitted.
-  private inAgentLoop = false
-
   // For ACP diff support: capture file contents before edit/write mutations,
   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
   // events may need to be implemented in pi in the future.
@@ -368,7 +364,6 @@ export class PiAcpSession {
   private settleTurns(error?: Error): void {
     const turns = [...(this.pendingTurn ? [this.pendingTurn] : []), ...this.turnQueue.splice(0)]
     this.pendingTurn = null
-    this.inAgentLoop = false
     this.emit({ sessionUpdate: 'session_info_update', _meta: { piAcp: { queueDepth: 0, running: false } } })
     const delivered = this.flushEmits()
     for (const turn of turns) {
@@ -552,22 +547,27 @@ export class PiAcpSession {
     await this.flushEmits()
   }
 
-  private async settleTurn(): Promise<void> {
-    const pendingTurn = this.pendingTurn
-    if (!pendingTurn) return
+  // Settling can start the next queued turn. If that throws, fail the session loudly rather than
+  // leaving the queue stalled with an unhandled rejection.
+  private settleTurnGuarded(turn: PendingTurn, handled = false): void {
+    void this.settleTurn(turn, handled).catch(err => this.fail(err instanceof Error ? err : new Error(String(err))))
+  }
+
+  private async settleTurn(turn: PendingTurn, handled = false): Promise<void> {
+    if (this.pendingTurn !== turn || (handled && turn.modelStarted)) return
 
     // Deliver pi events and context usage before settling the ACP request.
     await this.publishContextUsage()
-    if (this.disposed || this.terminalError || this.pendingTurn !== pendingTurn) return
-    if (!this.cancelRequested && pendingTurn.error) {
-      this.settleTurns(pendingTurn.error)
+    if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
+    if (handled && turn.modelStarted) return
+    if (!this.cancelRequested && turn.error) {
+      this.settleTurns(turn.error)
       return
     }
 
-    const reason: StopReason = this.cancelRequested ? 'cancelled' : pendingTurn.completionReason
-    pendingTurn.resolve(reason)
+    const reason: StopReason = this.cancelRequested ? 'cancelled' : turn.completionReason
+    turn.resolve(reason)
     this.pendingTurn = null
-    this.inAgentLoop = false
 
     // Start next queued prompt, if any.
     const next = this.turnQueue.shift()
@@ -643,9 +643,15 @@ export class PiAcpSession {
 
   private startTurn(t: QueuedTurn): void {
     this.cancelRequested = false
-    this.inAgentLoop = false
 
-    this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject, completionReason: 'end_turn' }
+    const turn: PendingTurn = {
+      modelStarted: false,
+      title: t.title,
+      resolve: t.resolve,
+      reject: t.reject,
+      completionReason: 'end_turn'
+    }
+    this.pendingTurn = turn
     void this.maybeAutoTitle(t.title)
 
     // Publish queue depth (0 because we're starting the turn now).
@@ -654,15 +660,19 @@ export class PiAcpSession {
       _meta: { piAcp: { queueDepth: this.turnQueue.length, running: true } }
     })
 
-    // Kick off pi, but completion is determined by pi events, not the RPC response.
-    // The prompt RPC only acknowledges acceptance; retry, compaction, or queued
-    // continuations may emit multiple `agent_end` events before `agent_settled`.
-    const pendingTurn = this.pendingTurn
-    this.proc.prompt(t.message, t.images).catch(err => {
-      if (this.disposed || this.terminalError || this.pendingTurn !== pendingTurn) return
-      const error = toPromptError(err)
-      this.settleTurns(this.cancelRequested ? undefined : error)
-    })
+    // Completion is normally determined by pi events, not the RPC response: retry,
+    // compaction, or queued continuations may emit multiple `agent_end` events before
+    // `agent_settled`. Input handled without model work emits no `agent_settled`.
+    this.proc.prompt(t.message, t.images).then(
+      disposition => {
+        if (disposition === 'handled') this.settleTurnGuarded(turn, true)
+      },
+      err => {
+        if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
+        const error = toPromptError(err)
+        this.settleTurns(this.cancelRequested ? undefined : error)
+      }
+    )
   }
 
   private handlePiEvent(ev: PiRpcEvent) {
@@ -1031,7 +1041,7 @@ export class PiAcpSession {
       }
 
       case 'agent_start': {
-        this.inAgentLoop = true
+        if (this.pendingTurn) this.pendingTurn.modelStarted = true
         break
       }
 
@@ -1044,12 +1054,11 @@ export class PiAcpSession {
       case 'agent_end': {
         // One low-level run ended. Pi may still retry, compact, or process a queued
         // continuation, so keep the ACP turn open until `agent_settled`.
-        this.inAgentLoop = false
         break
       }
 
       case 'agent_settled': {
-        void this.settleTurn()
+        if (this.pendingTurn) this.settleTurnGuarded(this.pendingTurn)
         break
       }
 

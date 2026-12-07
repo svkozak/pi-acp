@@ -37,6 +37,7 @@ Use `@agentclientprotocol/sdk`:
 - Smoke test (stdio): `npm run smoke`
 - Lint: `npm run lint`
 - Test: `npm run test`
+- Integration test (installs a pinned pi from npm, needs network): `npm run test:integration`
 
 ## Manual testing notes
 
