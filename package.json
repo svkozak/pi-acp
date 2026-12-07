@@ -37,6 +37,7 @@
     "build": "tsup",
     "start": "node dist/index.js",
     "format": "prettier . --write",
+    "format:check": "prettier . --check",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "node --import tsx --test test/**/*.test.ts",
