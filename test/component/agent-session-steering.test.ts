@@ -123,3 +123,18 @@ test('PiAcpAgent: _session/steering does not inject into a cancelled turn', asyn
   proc.emit({ type: 'agent_settled' })
   assert.equal(await turn, 'cancelled')
 })
+
+test('PiAcpSession: cancel sends abort without waiting for clear_queue', async () => {
+  const { session, proc } = setup()
+  let releaseClear!: () => void
+  proc.clearQueue = () => new Promise<void>(resolve => (releaseClear = resolve))
+
+  const turn = session.prompt('first')
+  const cancelling = session.cancel()
+
+  assert.equal(proc.abortCount, 1)
+  releaseClear()
+  await cancelling
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'cancelled')
+})
