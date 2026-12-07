@@ -125,6 +125,160 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[2]!.update as any).rawOutput, undefined)
 })
 
+function newSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
+  return new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+}
+
+const tick = () => new Promise(r => setTimeout(r, 0))
+
+test('PiAcpSession: a tool without partial output is in_progress from start to end', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: false,
+    result: { content: [{ type: 'text', text: 'ok' }] }
+  })
+  await tick()
+
+  assert.deepEqual(
+    conn.updates.map(u => (u.update as any).status),
+    ['in_progress', 'completed']
+  )
+})
+
+test('PiAcpSession: a started tool is pending while a gate dialog is open and resumes on approval', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'choice-0' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'sleep 60' } })
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-1',
+    method: 'select',
+    title: 'Allow bash?',
+    options: ['Allow', 'Deny']
+  })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'in_progress'])
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-1', value: 'Allow' }])
+})
+
+test('PiAcpSession: a tool declined at a gate dialog never returns to in_progress', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'no' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Allow write?', message: 'a.txt' })
+  await tick()
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: true,
+    result: { content: [{ type: 'text', text: 'denied by host' }] }
+  })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'failed'])
+})
+
+test('PiAcpSession: a tool already producing output is not held by a dialog', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'yes' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'a.txt' } })
+  proc.emit({
+    type: 'tool_execution_update',
+    toolCallId: 't1',
+    partialResult: { content: [{ type: 'text', text: 'reading' }] }
+  })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Continue?', message: '' })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'in_progress'])
+})
+
+for (const [label, kind] of [
+  ['No', 'reject_once'],
+  ['Deny', 'reject_once'],
+  ['Cancel', 'reject_once'],
+  ['Not now', 'reject_once'],
+  ["Don't allow", 'reject_once'],
+  ['Don\u2019t allow', 'reject_once'],
+  ['Never allow', 'reject_once'],
+  ['Yes', 'allow_once'],
+  ["Don't ask again", 'allow_once'],
+  ['Never ask again', 'allow_once'],
+  ['Skip tests and deploy', 'allow_once'],
+  ['Stop asking, allow all', 'allow_once'],
+  ['None of these, use defaults', 'allow_once']
+] as const) {
+  test(`PiAcpSession: select option ${JSON.stringify(label)} is typed ${kind}`, async () => {
+    const conn = new FakeAgentSideConnection()
+    conn.nextPermissionResponse = { outcome: { outcome: 'cancelled' } }
+    const proc = new FakePiRpcProcess()
+    newSession(conn, proc)
+
+    proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Pick', options: [label] })
+    await tick()
+
+    assert.equal((conn.permissionRequests[0] as any).options[0].kind, kind)
+  })
+}
+
+test('PiAcpSession: a declining select option is typed reject_once', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'choice-1' } }
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-1',
+    method: 'select',
+    title: 'Allow write?',
+    options: ['Allow once', 'Reject once']
+  })
+
+  await new Promise(r => setTimeout(r, 0))
+
+  // A host that routes on the ACP `kind` field must not read this rejection as an approval.
+  assert.deepEqual((conn.permissionRequests[0] as any).options, [
+    { optionId: 'choice-0', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'choice-1', name: 'Reject once', kind: 'reject_once' }
+  ])
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-1', value: 'Reject once' }])
+})
+
 test('PiAcpSession: emits tool locations from pi path args', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
