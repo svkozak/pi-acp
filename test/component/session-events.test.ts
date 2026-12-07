@@ -641,7 +641,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
   )
 })
 
-test('PiAcpSession: emits streamed tool locations from pi path args', async () => {
+test('PiAcpSession: waits for streamed tool paths to complete before emitting locations', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -654,10 +654,26 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
     fileCommands: []
   })
 
+  const emitToolCall = (type: 'toolcall_start' | 'toolcall_delta', path: string) => {
+    proc.emit({
+      type: 'message_update',
+      assistantMessageEvent: {
+        type,
+        partial: {
+          content: [{ type: 'toolCall', id: 't1', name: 'write', arguments: { path } }]
+        },
+        contentIndex: 0
+      }
+    })
+  }
+
+  emitToolCall('toolcall_start', '/')
+  emitToolCall('toolcall_delta', '/tmp')
+  emitToolCall('toolcall_delta', '/tmp/test.txt')
   proc.emit({
     type: 'message_update',
     assistantMessageEvent: {
-      type: 'toolcall_start',
+      type: 'toolcall_end',
       toolCall: {
         id: 't1',
         name: 'write',
@@ -668,9 +684,55 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
 
   await new Promise(r => setTimeout(r, 0))
 
-  assert.equal(conn.updates.length, 1)
+  assert.equal(conn.updates.length, 4)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  for (const update of conn.updates.slice(0, -1)) {
+    assert.equal((update.update as any).locations, undefined)
+  }
+  assert.equal(conn.updates[3]!.update.sessionUpdate, 'tool_call_update')
+  assert.deepEqual((conn.updates[3]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+})
+
+test('PiAcpSession: surfaces a streamed tool call from the slim toolcall_start of pi >= 0.84', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  for (const assistantMessageEvent of [
+    { type: 'toolcall_start', contentIndex: 0, id: 't1', toolName: 'write' },
+    { type: 'toolcall_delta', contentIndex: 0, delta: '{"path":"/tm' },
+    {
+      type: 'toolcall_end',
+      contentIndex: 0,
+      toolCall: { type: 'toolCall', id: 't1', name: 'write', arguments: { path: '/tmp/test.txt', content: 'hi' } }
+    }
+  ]) {
+    proc.emit({ type: 'message_update', assistantMessageEvent })
+  }
+
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.equal(conn.updates.length, 2)
+  assert.deepEqual(conn.updates[0]!.update, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 't1',
+    title: 'write',
+    kind: 'edit',
+    status: 'pending',
+    locations: undefined,
+    rawInput: undefined
+  })
+  assert.equal(conn.updates[1]!.update.sessionUpdate, 'tool_call_update')
+  assert.deepEqual((conn.updates[1]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  assert.deepEqual((conn.updates[1]!.update as any).rawInput, { path: '/tmp/test.txt', content: 'hi' })
 })
 
 test('PiAcpSession: emits edit tool line when oldText matches uniquely', async () => {
