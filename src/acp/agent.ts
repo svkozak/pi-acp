@@ -42,7 +42,8 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
-import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slash-commands.js'
+import { loadSlashCommands, toAvailableCommands } from './slash-commands.js'
+import { parseCommandArgs } from '../pi-rpc/args.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'

@@ -128,8 +128,11 @@ Point your ACP client to the built `dist/index.js`:
 - `PI_ACP_ENABLE_EMBEDDED_CONTEXT=true` advertises ACP `promptCapabilities.embeddedContext` support to the client.
 - Default: unset/any other value means `false`.
 - When disabled, compliant ACP clients should avoid sending embedded `resource` blocks. If they send them anyway, `pi-acp` still degrades gracefully by converting them into plain-text prompt context.
+- `PI_ACP_PI_ARGS` passes extra CLI flags to the underlying `pi` process, appended after the built-in ones (`--mode rpc --no-themes`). Values are split with bash-style quoting, so arguments containing spaces can be quoted (e.g. `--tools "read, bash"`).
+- Useful for disabling or restricting tools (`--no-tools`, `--no-builtin-tools`, `--tools`, `--exclude-tools`), or for disabling resources (`--no-extensions`, `--no-mcp`, `--no-skills`).
+- Flags are validated by `pi` itself; avoid flags that conflict with how `pi-acp` manages the process (`--mode`, `--session`, `--print`, `--export`).
 
-You can add the environment variable in the Zed settings with:
+You can add the environment variables in the Zed settings with:
 
 ```json
   "agent_servers": {
@@ -139,6 +142,7 @@ You can add the environment variable in the Zed settings with:
       "args": ["/path/to/pi-acp/dist/index.js"],
       "env": {
           "PI_ACP_ENABLE_EMBEDDED_CONTEXT": "true",
+          "PI_ACP_PI_ARGS": "--no-tools"
       }
     }
   }

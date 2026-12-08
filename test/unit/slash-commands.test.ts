@@ -1,11 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {
-  expandSlashCommand,
-  parseCommandArgs,
-  substituteArgs,
-  toAvailableCommands
-} from '../../src/acp/slash-commands.js'
+import { expandSlashCommand, substituteArgs, toAvailableCommands } from '../../src/acp/slash-commands.js'
+import { parseCommandArgs } from '../../src/pi-rpc/args.js'
 
 test('parseCommandArgs: handles quotes', () => {
   assert.deepEqual(parseCommandArgs('a b'), ['a', 'b'])
