@@ -2,17 +2,20 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { PiRpcProcess, type PiRpcEvent } from '../../src/pi-rpc/process.js'
 
 function makeProcess(): { stdout: PassThrough; events: PiRpcEvent[]; proc: PiRpcProcess } {
   const stdout = new PassThrough()
-  const child: any = new EventEmitter()
-  child.stdout = stdout
-  child.stderr = new PassThrough()
-  child.stdin = new PassThrough()
-  child.kill = () => {}
+  const child = Object.assign(new EventEmitter(), {
+    stdout,
+    stderr: new PassThrough(),
+    stdin: new PassThrough(),
+    kill: () => true
+  })
   // The constructor is private in TS only; tests drive it directly to avoid spawning `pi`.
-  const proc = new (PiRpcProcess as unknown as new (c: any) => PiRpcProcess)(child)
+  const Constructor = PiRpcProcess as unknown as new (child: ChildProcessWithoutNullStreams) => PiRpcProcess
+  const proc = new Constructor(child as unknown as ChildProcessWithoutNullStreams)
   const events: PiRpcEvent[] = []
   proc.onEvent(event => events.push(event))
   return { stdout, events, proc }
