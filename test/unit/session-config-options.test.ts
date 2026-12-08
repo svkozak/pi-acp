@@ -410,3 +410,41 @@ test('PiAcpAgent: setSessionConfigOption rejects an empty model id and surfaces 
   await assert.rejects(() => select('beta'), /get_available_models failed/)
   assert.equal(setModelCalls.length, 0)
 })
+
+test('PiAcpAgent: setSessionConfigOption switches to the current model when the catalog lacks it', async () => {
+  const conn = new FakeAgentSideConnection()
+  const state = { thinkingLevel: 'medium', model: { provider: 'http://localhost:8000', id: 'qwen3-27b' } }
+  const setModelCalls: Array<{ provider: string; modelId: string }> = []
+
+  const session = {
+    sessionId: 's1',
+    cwd: process.cwd(),
+    proc: {
+      async getAvailableThinkingLevels() {
+        return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+      },
+      async getAvailableModels() {
+        return { models: [{ provider: 'test', id: 'alpha', name: 'Alpha' }] }
+      },
+      async getState() {
+        return state
+      },
+      async setModel(provider: string, modelId: string) {
+        setModelCalls.push({ provider, modelId })
+      }
+    },
+    async publishContextUsage() {
+      // Context usage publishing is covered in test/unit/context-usage.test.ts.
+    }
+  }
+
+  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  ;(agent as any).sessions = new FakeSessions(session) as any
+
+  await agent.setSessionConfigOption({
+    sessionId: 's1',
+    configId: 'model',
+    value: ' http://localhost:8000/qwen3-27b '
+  } as any)
+  assert.deepEqual(setModelCalls, [{ provider: 'http://localhost:8000', modelId: 'qwen3-27b' }])
+})
