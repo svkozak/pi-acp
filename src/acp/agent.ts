@@ -1064,7 +1064,7 @@ export class PiAcpAgent implements ACPAgent {
             title: toolName,
             kind: toToolKind(toolName),
             status: isError ? 'failed' : 'completed',
-            locations: toToolCallLocations(toolInput, params.cwd),
+            locations: toToolCallLocations(toolName, toolInput, params.cwd),
             rawInput: toolInput ?? null,
             rawOutput: m
           }

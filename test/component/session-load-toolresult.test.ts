@@ -79,7 +79,8 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
             role: 'assistant',
             content: [
               { type: 'toolCall', id: 'call_bash', name: 'bash', arguments: { command: 'ls -la' } },
-              { type: 'toolCall', id: 'call_read', name: 'read', arguments: { path: 'README.md' } }
+              { type: 'toolCall', id: 'call_read', name: 'read', arguments: { path: 'README.md' } },
+              { type: 'toolCall', id: 'call_slice', name: 'read', arguments: { path: 'README.md', offset: 40 } }
             ]
           },
           {
@@ -94,6 +95,13 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
             toolCallId: 'call_read',
             toolName: 'read',
             content: [{ type: 'text', text: 'y' }],
+            isError: false
+          },
+          {
+            role: 'toolResult',
+            toolCallId: 'call_slice',
+            toolName: 'read',
+            content: [{ type: 'text', text: 'z' }],
             isError: false
           }
         ]
@@ -120,6 +128,8 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
     assert.deepEqual(read.rawInput, { path: 'README.md' })
     assert.deepEqual(read.locations, [{ path: resolve('/tmp/project', 'README.md') }])
     assert.equal(read.status, 'completed')
+    const slice = calls.find(u => u.toolCallId === 'call_slice')
+    assert.deepEqual(slice.locations, [{ path: resolve('/tmp/project', 'README.md'), line: 40 }])
   } finally {
     PiRpcProcess.spawn = originalSpawn
   }
