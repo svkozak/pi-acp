@@ -8,6 +8,7 @@ import { PiAcpSession } from '../../src/acp/session.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 import { writeFakePiCommand } from '../helpers/fake-pi-command.js'
+import { rm } from 'node:fs/promises'
 
 class LifecycleProcess extends FakePiRpcProcess {
   disposed = false
@@ -163,7 +164,7 @@ test('client disconnect terminates all Pi subprocesses', { timeout: 5000 }, asyn
   const { spawn } = await import('node:child_process')
   const { createInterface } = await import('node:readline')
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-disconnect-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   const exits = join(root, 'exits')
   const command = writeFakePiCommand(
     root,
