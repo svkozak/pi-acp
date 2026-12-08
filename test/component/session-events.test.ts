@@ -63,6 +63,171 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
   })
 })
 
+function withThinkHoldMs(t: { after: (fn: () => void) => void }, value: string): void {
+  const prev = process.env.PI_ACP_THINK_HOLD_MS
+  process.env.PI_ACP_THINK_HOLD_MS = value
+  t.after(() => {
+    if (prev === undefined) delete process.env.PI_ACP_THINK_HOLD_MS
+    else process.env.PI_ACP_THINK_HOLD_MS = prev
+  })
+}
+
+function chunkBlocks(conn: FakeAgentSideConnection): string[] {
+  const blocks: string[] = []
+  for (const { update } of conn.updates) {
+    if (update.sessionUpdate !== 'agent_thought_chunk' && update.sessionUpdate !== 'agent_message_chunk') continue
+    const kind = update.sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'text'
+    const text = update.content.type === 'text' ? update.content.text : ''
+    const last = blocks.at(-1)
+    if (last?.startsWith(`${kind}:`)) blocks[blocks.length - 1] = last + text
+    else blocks.push(`${kind}:${text}`)
+  }
+  return blocks
+}
+
+const thinking = (delta: string) => ({
+  type: 'message_update',
+  assistantMessageEvent: { type: 'thinking_delta', delta }
+})
+const text = (delta: string) => ({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } })
+const assistantStart = { type: 'message_start', message: { role: 'assistant', content: [] } }
+const assistantEnd = { type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'stop' } }
+
+test('PiAcpSession: keeps reasoning that arrives after the answer started in one thought block', async t => {
+  withThinkHoldMs(t, '8')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(assistantStart)
+  proc.emit(thinking('think1'))
+  proc.emit(text('There are '))
+  proc.emit(thinking(' reasoning'))
+  await new Promise(r => setTimeout(r, 0))
+  assert.deepEqual(chunkBlocks(conn), ['thought:think1 reasoning'])
+
+  // Released after the hold; later text streams directly.
+  await new Promise(r => setTimeout(r, 30))
+  proc.emit(text("3 r's"))
+  await new Promise(r => setTimeout(r, 0))
+  assert.deepEqual(chunkBlocks(conn), ['thought:think1 reasoning', "text:There are 3 r's"])
+})
+
+test('PiAcpSession: releases held answer text at message end and holds again in the next message', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(assistantStart)
+  proc.emit(thinking('a'))
+  proc.emit(text('first'))
+  proc.emit(assistantEnd)
+  proc.emit(assistantStart)
+  proc.emit(thinking('b'))
+  proc.emit(text('second'))
+  proc.emit(thinking(' late'))
+  proc.emit(assistantEnd)
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:a', 'text:first', 'thought:b late', 'text:second'])
+})
+
+test('PiAcpSession: a new thinking block after the held answer text releases it first', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  const delta = (type: string, contentIndex: number, d: string) => ({
+    type: 'message_update',
+    assistantMessageEvent: { type, contentIndex, delta: d }
+  })
+  proc.emit(assistantStart)
+  proc.emit(delta('thinking_delta', 0, 'A'))
+  proc.emit(delta('text_delta', 1, 'B'))
+  proc.emit(delta('thinking_delta', 0, ' late'))
+  proc.emit(delta('thinking_delta', 2, 'C'))
+  proc.emit(delta('text_delta', 3, 'D'))
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:A late', 'text:B', 'thought:C', 'text:D'])
+})
+
+test('PiAcpSession: unrelated events and earlier messages do not end the hold for a new message', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  const delta = (type: string, contentIndex: number, d: string) => ({
+    type: 'message_update',
+    assistantMessageEvent: { type, contentIndex, delta: d }
+  })
+  proc.emit(assistantStart)
+  proc.emit(delta('thinking_delta', 0, 'a'))
+  proc.emit(delta('text_delta', 1, 'one'))
+  proc.emit(assistantEnd)
+  proc.emit(assistantStart)
+  proc.emit({ type: 'session_info_changed', name: 'Title' })
+  proc.emit(delta('thinking_delta', 2, 'b'))
+  proc.emit(delta('text_delta', 3, 'two'))
+  proc.emit(delta('thinking_delta', 2, ' late'))
+  proc.emit(assistantEnd)
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:a', 'text:one', 'thought:b late', 'text:two'])
+})
+
+test('PiAcpSession: late reasoning cannot hold the answer for more than a few hold periods', async t => {
+  withThinkHoldMs(t, '10')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(assistantStart)
+  proc.emit(thinking('a'))
+  proc.emit(text('answer'))
+  for (let i = 0; i < 20; i++) {
+    await new Promise(r => setTimeout(r, 5))
+    proc.emit(thinking('.'))
+  }
+
+  assert.ok(chunkBlocks(conn).some(b => b === 'text:answer'))
+})
+
+test('PiAcpSession: releases held answer text when the turn settles', async t => {
+  withThinkHoldMs(t, '10000')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = newSession(conn, proc)
+
+  const turn = session.prompt('hello')
+  proc.emit({ type: 'agent_start' })
+  proc.emit(assistantStart)
+  proc.emit(thinking('think'))
+  proc.emit(text('There are '))
+  await new Promise(r => setTimeout(r, 0))
+  assert.deepEqual(chunkBlocks(conn), ['thought:think'])
+  proc.emit({ type: 'agent_settled' })
+
+  assert.equal(await turn, 'end_turn')
+  assert.deepEqual(chunkBlocks(conn), ['thought:think', 'text:There are '])
+})
+
+test('PiAcpSession: PI_ACP_THINK_HOLD_MS=0 streams answer text without holding', async t => {
+  withThinkHoldMs(t, '0')
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(thinking('think'))
+  proc.emit(text('now'))
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual(chunkBlocks(conn), ['thought:think', 'text:now'])
+})
+
 test('PiAcpSession: emits tool_call + tool_call_update + completes', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()

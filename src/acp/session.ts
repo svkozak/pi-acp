@@ -102,6 +102,14 @@ async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
   }
 }
 
+/** `PI_ACP_THINK_HOLD_MS`: how long to hold answer text for late reasoning; 0 disables the hold. */
+function answerHoldMsFromEnv(): number {
+  const raw = process.env.PI_ACP_THINK_HOLD_MS?.trim()
+  const ms = raw ? Number(raw) : NaN
+  // setTimeout fires at once for delays it can't represent.
+  return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 2 ** 31 - 1) : 200
+}
+
 /**
  * ACP has no neutral option kind, so a declining label (No, Cancel, Deny…) must be `reject_once`;
  * stamping every option `allow_once` tells the host a "No" is an approval. Only a leading decline
@@ -366,6 +374,17 @@ export class PiAcpSession {
   private usageVersion = 0
   private currentUsageRequest: { version: number; done: Promise<void> } | null = null
 
+  // Some providers send reasoning after the answer has started, and pi appends it to the message's
+  // thinking block. Clients render chunks in arrival order, so that would split the thought block
+  // around the first words of the answer. Hold the answer briefly while reasoning may still arrive.
+  private readonly answerHoldMs = answerHoldMsFromEnv()
+  private messageHasThinking = false
+  private answerShown = false
+  private heldAnswer = ''
+  private heldAnswerIndex: number | undefined
+  private heldAnswerSince = 0
+  private answerHoldTimer: NodeJS.Timeout | null = null
+
   constructor(opts: {
     sessionId: string
     cwd: string
@@ -398,6 +417,7 @@ export class PiAcpSession {
   }
 
   private settleTurns(error?: Error): void {
+    this.releaseAnswer()
     const turns = [...(this.pendingTurn ? [this.pendingTurn] : []), ...this.turnQueue.splice(0)]
     this.pendingTurn = null
     this.emit({ sessionUpdate: 'session_info_update', _meta: { piAcp: { queueDepth: 0, running: false } } })
@@ -637,6 +657,7 @@ export class PiAcpSession {
 
     // Deliver pi events and context usage before settling the ACP request. A refresh may already
     // be in flight, so bound the whole wait rather than each request.
+    this.releaseAnswer()
     await waitAtMost(this.refreshContextUsage(), SESSION_STATS_TIMEOUT_MS)
     await this.flushEmits()
     if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
@@ -712,6 +733,25 @@ export class PiAcpSession {
     })
   }
 
+  /** Sends held answer text. Once any answer text is shown, the rest of the message streams directly. */
+  private releaseAnswer(): void {
+    if (this.answerHoldTimer) clearTimeout(this.answerHoldTimer)
+    this.answerHoldTimer = null
+    this.heldAnswerIndex = undefined
+    const text = this.heldAnswer
+    this.heldAnswer = ''
+    if (!text) return
+    this.answerShown = true
+    this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+  }
+
+  private holdAnswer(): void {
+    if (this.answerHoldTimer) clearTimeout(this.answerHoldTimer)
+    // Late reasoning extends the hold, but never past a few hold periods.
+    const left = this.heldAnswerSince + 5 * this.answerHoldMs - Date.now()
+    this.answerHoldTimer = setTimeout(() => this.releaseAnswer(), Math.max(0, Math.min(this.answerHoldMs, left)))
+  }
+
   /**
    * A call whose stream was aborted or failed is never executed, so pi sends no
    * tool_execution_end for it. Close such calls once the run is over, or the client
@@ -772,7 +812,16 @@ export class PiAcpSession {
     if (this.disposed || this.terminalError) return
     const type = String((ev as any).type ?? '')
 
+    // Anything but a streaming delta ends the hold, so held text keeps its place in the stream.
+    if (type !== 'message_update') this.releaseAnswer()
+
     switch (type) {
+      case 'message_start': {
+        this.messageHasThinking = false
+        this.answerShown = false
+        break
+      }
+
       case 'message_end': {
         this.usageVersion++
         void this.refreshContextUsage()
@@ -804,24 +853,44 @@ export class PiAcpSession {
 
         // Stream assistant text.
         if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
-          this.emit({
-            sessionUpdate: 'agent_message_chunk',
-            content: { type: 'text', text: ame.delta } satisfies ContentBlock
-          })
+          if (this.answerShown || !this.messageHasThinking || this.answerHoldMs === 0) {
+            this.answerShown = true
+            this.emit({
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: ame.delta } satisfies ContentBlock
+            })
+          } else {
+            if (!this.heldAnswer) {
+              this.heldAnswerIndex = typeof ame.contentIndex === 'number' ? ame.contentIndex : undefined
+              this.heldAnswerSince = Date.now()
+            }
+            this.heldAnswer += ame.delta
+            if (!this.answerHoldTimer) this.holdAnswer()
+          }
           break
         }
 
         if (ame?.type === 'thinking_delta' && typeof ame.delta === 'string') {
+          this.messageHasThinking = true
+          // A thinking block after the held text is a new block, not late reasoning.
+          const newBlock =
+            typeof ame.contentIndex === 'number' &&
+            this.heldAnswerIndex !== undefined &&
+            ame.contentIndex > this.heldAnswerIndex
+          if (newBlock) this.releaseAnswer()
           this.emit({
             sessionUpdate: 'agent_thought_chunk',
             content: { type: 'text', text: ame.delta } satisfies ContentBlock
           })
+          // Late reasoning is still arriving: keep holding the answer.
+          if (this.answerHoldTimer) this.holdAnswer()
           break
         }
 
         // Surface tool calls ASAP so clients (e.g. Zed) can show a tool-in-use/loading UI
         // while the model is still streaming tool call args.
         if (ame?.type === 'toolcall_start' || ame?.type === 'toolcall_delta' || ame?.type === 'toolcall_end') {
+          this.releaseAnswer()
           const toolCall =
             // pi sometimes includes the tool call directly on the event
             (ame as any)?.toolCall ??
