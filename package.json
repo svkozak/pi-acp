@@ -43,7 +43,7 @@
     "test": "node --import tsx --import ./test/helpers/isolate-home.ts --test test/**/*.test.ts",
     "test:integration": "npm run build && node --test test/integration/*.test.mjs",
     "smoke": "node scripts/smoke-acp.mjs",
-    "prepack": "npm run build",
+    "prepare": "npm run build",
     "prepublishOnly": "npm run test && npm run build"
   },
   "dependencies": {
