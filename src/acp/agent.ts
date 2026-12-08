@@ -52,6 +52,8 @@ import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSy
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
 import { join, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import crossSpawn from 'cross-spawn'
+import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
 
 type AdvertisedModel = {
   modelId: string
@@ -362,7 +364,10 @@ export class PiAcpAgent implements ACPAgent {
     const { configOptions, models, modes } = configuration
 
     const quietStartup = getQuietStartup(params.cwd)
-    const updateNotice = buildUpdateNotice()
+    const checkForUpdates = isUpdateCheckEnabled()
+    // Each probe blocks session/new, so skip `pi --version` when nothing will show it.
+    const piVersion = !quietStartup || checkForUpdates ? getInstalledPiVersion() : null
+    const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
     // the "New version available" notice (if any) since it's high-signal and actionable.
@@ -373,6 +378,7 @@ export class PiAcpAgent implements ACPAgent {
       : buildStartupInfo({
           cwd: params.cwd,
           fileCommands,
+          piVersion,
           updateNotice
         })
 
@@ -1463,17 +1469,37 @@ function compareSemver(a: string, b: string): number {
   return 0
 }
 
-function buildUpdateNotice(): string | null {
+const PI_VERSION_TIMEOUT_MS = 2000
+
+/**
+ * Whether to look up the latest pi on npm during session/new. Uses pi's own switches for its
+ * version check, with pi's rules: any PI_SKIP_VERSION_CHECK, or PI_OFFLINE set to 1/true/yes.
+ */
+export function isUpdateCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.PI_SKIP_VERSION_CHECK) return false
+  return !['1', 'true', 'yes'].includes(env.PI_OFFLINE?.toLowerCase() ?? '')
+}
+
+/** Version of the pi that sessions run (honoring PI_ACP_PI_COMMAND), or null if it can't be read. */
+function getInstalledPiVersion(): string | null {
+  const cmd = getPiCommand(process.env.PI_ACP_PI_COMMAND)
+  // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
+  const run = shouldUseShellForPiCommand(cmd) ? crossSpawn.sync : spawnSync
+  try {
+    const res = run(cmd, ['--version'], { encoding: 'utf-8', timeout: PI_VERSION_TIMEOUT_MS })
+    if (res.status !== 0) return null
+    const version = (String(res.stdout ?? '').trim() || String(res.stderr ?? '').trim()).replace(/^v/i, '')
+    return version || null
+  } catch {
+    return null
+  }
+}
+
+function buildUpdateNotice(installed: string): string | null {
   // Best-effort update check against npm registry.
   // Important: keep it fast to not slow down session/new.
   try {
-    const piVersion = spawnSync('pi', ['--version'], { encoding: 'utf-8' })
-    const installed = (String(piVersion.stdout ?? '').trim() || String(piVersion.stderr ?? '').trim()).replace(
-      /^v/i,
-      ''
-    )
-
-    if (!installed || !isSemver(installed)) return null
+    if (!isSemver(installed)) return null
 
     const latestRes = spawnSync('npm', ['view', '@earendil-works/pi-coding-agent', 'version'], {
       encoding: 'utf-8',
@@ -1495,26 +1521,17 @@ function buildUpdateNotice(): string | null {
 function buildStartupInfo(opts: {
   cwd: string
   fileCommands: ReturnType<typeof loadSlashCommands>
+  piVersion: string | null
   updateNotice: string | null
 }): string {
   void opts.fileCommands
 
   const md: string[] = []
 
-  // pi version header
-  try {
-    const piVersion = spawnSync('pi', ['--version'], { encoding: 'utf-8' })
-    const installed = (String(piVersion.stdout ?? '').trim() || String(piVersion.stderr ?? '').trim()).replace(
-      /^v/i,
-      ''
-    )
-    if (installed) {
-      md.push(`pi v${installed}`)
-      md.push('---')
-      md.push('')
-    }
-  } catch {
-    // ignore
+  if (opts.piVersion) {
+    md.push(`pi v${opts.piVersion}`)
+    md.push('---')
+    md.push('')
   }
 
   const addSection = (title: string, items: string[]) => {
