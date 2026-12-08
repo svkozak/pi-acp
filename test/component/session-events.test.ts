@@ -2,8 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { PiAcpSession } from '../../src/acp/session.js'
+import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
 test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
@@ -124,6 +125,160 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[2]!.update as any).rawOutput, undefined)
 })
 
+function newSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
+  return new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+}
+
+const tick = () => new Promise(r => setTimeout(r, 0))
+
+test('PiAcpSession: a tool without partial output is in_progress from start to end', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: false,
+    result: { content: [{ type: 'text', text: 'ok' }] }
+  })
+  await tick()
+
+  assert.deepEqual(
+    conn.updates.map(u => (u.update as any).status),
+    ['in_progress', 'completed']
+  )
+})
+
+test('PiAcpSession: a started tool is pending while a gate dialog is open and resumes on approval', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'choice-0' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'sleep 60' } })
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-1',
+    method: 'select',
+    title: 'Allow bash?',
+    options: ['Allow', 'Deny']
+  })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'in_progress'])
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-1', value: 'Allow' }])
+})
+
+test('PiAcpSession: a tool declined at a gate dialog never returns to in_progress', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'no' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'write', args: { path: 'a.txt' } })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Allow write?', message: 'a.txt' })
+  await tick()
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: true,
+    result: { content: [{ type: 'text', text: 'denied by host' }] }
+  })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'pending', 'failed'])
+})
+
+test('PiAcpSession: a tool already producing output is not held by a dialog', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'yes' } }
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'a.txt' } })
+  proc.emit({
+    type: 'tool_execution_update',
+    toolCallId: 't1',
+    partialResult: { content: [{ type: 'text', text: 'reading' }] }
+  })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Continue?', message: '' })
+  await tick()
+
+  const t1 = conn.updates.filter(u => (u.update as any).toolCallId === 't1').map(u => (u.update as any).status)
+  assert.deepEqual(t1, ['in_progress', 'in_progress'])
+})
+
+for (const [label, kind] of [
+  ['No', 'reject_once'],
+  ['Deny', 'reject_once'],
+  ['Cancel', 'reject_once'],
+  ['Not now', 'reject_once'],
+  ["Don't allow", 'reject_once'],
+  ['Don\u2019t allow', 'reject_once'],
+  ['Never allow', 'reject_once'],
+  ['Yes', 'allow_once'],
+  ["Don't ask again", 'allow_once'],
+  ['Never ask again', 'allow_once'],
+  ['Skip tests and deploy', 'allow_once'],
+  ['Stop asking, allow all', 'allow_once'],
+  ['None of these, use defaults', 'allow_once']
+] as const) {
+  test(`PiAcpSession: select option ${JSON.stringify(label)} is typed ${kind}`, async () => {
+    const conn = new FakeAgentSideConnection()
+    conn.nextPermissionResponse = { outcome: { outcome: 'cancelled' } }
+    const proc = new FakePiRpcProcess()
+    newSession(conn, proc)
+
+    proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Pick', options: [label] })
+    await tick()
+
+    assert.equal((conn.permissionRequests[0] as any).options[0].kind, kind)
+  })
+}
+
+test('PiAcpSession: a declining select option is typed reject_once', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.nextPermissionResponse = { outcome: { outcome: 'selected', optionId: 'choice-1' } }
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'ui-1',
+    method: 'select',
+    title: 'Allow write?',
+    options: ['Allow once', 'Reject once']
+  })
+
+  await new Promise(r => setTimeout(r, 0))
+
+  // A host that routes on the ACP `kind` field must not read this rejection as an approval.
+  assert.deepEqual((conn.permissionRequests[0] as any).options, [
+    { optionId: 'choice-0', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'choice-1', name: 'Reject once', kind: 'reject_once' }
+  ])
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'ui-1', value: 'Reject once' }])
+})
+
 test('PiAcpSession: emits tool locations from pi path args', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -143,7 +298,7 @@ test('PiAcpSession: emits tool locations from pi path args', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: `${process.cwd()}/src/acp/session.ts` }])
+  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: resolve(process.cwd(), 'src/acp/session.ts') }])
 })
 
 test('PiAcpSession: handles extension select via ACP permission request', async () => {
@@ -340,7 +495,7 @@ test('PiAcpSession: falls back to a generic retry message when auto_retry_start 
   })
 })
 
-test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_start status text', async () => {
+test('PiAcpSession: reports the reason for each retry, including retries with malformed timing', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -348,7 +503,7 @@ test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_star
     sessionId: 's1',
     cwd: process.cwd(),
     mcpServers: [],
-    proc: proc as any,
+    proc: proc as unknown as PiRpcProcess,
     conn: asAgentConn(conn),
     fileCommands: []
   })
@@ -358,15 +513,25 @@ test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_star
     attempt: 1,
     maxAttempts: 4,
     delayMs: 1500,
-    errorMessage: 'provider overloaded: 529'
-  } as any)
+    errorMessage: '  provider overloaded: 529  '
+  })
+  proc.emit({ type: 'auto_retry_start', attempt: 2, maxAttempts: 4, delayMs: 3000, errorMessage: 'Connection reset' })
+  proc.emit({ type: 'auto_retry_start', attempt: 'oops', errorMessage: 'Still unavailable' })
+  for (const errorMessage of [undefined, '', '  ', 123, null]) {
+    proc.emit({ type: 'auto_retry_start', attempt: 3, maxAttempts: 4, delayMs: 1000, errorMessage })
+  }
 
   await new Promise(r => setTimeout(r, 0))
 
-  assert.equal(conn.updates.length, 1)
-  assert.equal(conn.updates[0]!.update.sessionUpdate, 'agent_message_chunk')
-  assert.equal((conn.updates[0]!.update as any).content.text, 'Retrying (attempt 1/4, waiting 2s)...')
-  assert.equal((conn.updates[0]!.update as any).content.text.includes('provider overloaded'), false)
+  assert.deepEqual(
+    conn.updates.map(({ update }) => update),
+    [
+      'Retrying (attempt 1/4, waiting 2s)... provider overloaded: 529',
+      'Retrying (attempt 2/4, waiting 3s)... Connection reset',
+      'Retrying... Still unavailable',
+      ...Array<string>(5).fill('Retrying (attempt 3/4, waiting 1s)...')
+    ].map(text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }))
+  )
 })
 
 test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
@@ -382,7 +547,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
     fileCommands: []
   })
 
-  proc.emit({ type: 'auto_retry_end' } as any)
+  proc.emit({ type: 'auto_retry_end', success: true })
 
   await new Promise(r => setTimeout(r, 0))
 
@@ -430,7 +595,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_compaction_end', async ()
     fileCommands: []
   })
 
-  proc.emit({ type: 'auto_compaction_end' } as any)
+  proc.emit({ type: 'auto_compaction_end', result: { summary: 'Summarized context' }, aborted: false })
 
   await new Promise(r => setTimeout(r, 0))
 
@@ -476,7 +641,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
   )
 })
 
-test('PiAcpSession: emits streamed tool locations from pi path args', async () => {
+test('PiAcpSession: waits for streamed tool paths to complete before emitting locations', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -489,10 +654,26 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
     fileCommands: []
   })
 
+  const emitToolCall = (type: 'toolcall_start' | 'toolcall_delta', path: string) => {
+    proc.emit({
+      type: 'message_update',
+      assistantMessageEvent: {
+        type,
+        partial: {
+          content: [{ type: 'toolCall', id: 't1', name: 'write', arguments: { path } }]
+        },
+        contentIndex: 0
+      }
+    })
+  }
+
+  emitToolCall('toolcall_start', '/')
+  emitToolCall('toolcall_delta', '/tmp')
+  emitToolCall('toolcall_delta', '/tmp/test.txt')
   proc.emit({
     type: 'message_update',
     assistantMessageEvent: {
-      type: 'toolcall_start',
+      type: 'toolcall_end',
       toolCall: {
         id: 't1',
         name: 'write',
@@ -503,9 +684,55 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
 
   await new Promise(r => setTimeout(r, 0))
 
-  assert.equal(conn.updates.length, 1)
+  assert.equal(conn.updates.length, 4)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  for (const update of conn.updates.slice(0, -1)) {
+    assert.equal((update.update as any).locations, undefined)
+  }
+  assert.equal(conn.updates[3]!.update.sessionUpdate, 'tool_call_update')
+  assert.deepEqual((conn.updates[3]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+})
+
+test('PiAcpSession: surfaces a streamed tool call from the slim toolcall_start of pi >= 0.84', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  for (const assistantMessageEvent of [
+    { type: 'toolcall_start', contentIndex: 0, id: 't1', toolName: 'write' },
+    { type: 'toolcall_delta', contentIndex: 0, delta: '{"path":"/tm' },
+    {
+      type: 'toolcall_end',
+      contentIndex: 0,
+      toolCall: { type: 'toolCall', id: 't1', name: 'write', arguments: { path: '/tmp/test.txt', content: 'hi' } }
+    }
+  ]) {
+    proc.emit({ type: 'message_update', assistantMessageEvent })
+  }
+
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.equal(conn.updates.length, 2)
+  assert.deepEqual(conn.updates[0]!.update, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 't1',
+    title: 'write',
+    kind: 'edit',
+    status: 'pending',
+    locations: undefined,
+    rawInput: undefined
+  })
+  assert.equal(conn.updates[1]!.update.sessionUpdate, 'tool_call_update')
+  assert.deepEqual((conn.updates[1]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  assert.deepEqual((conn.updates[1]!.update as any).rawInput, { path: '/tmp/test.txt', content: 'hi' })
 })
 
 test('PiAcpSession: emits edit tool line when oldText matches uniquely', async () => {

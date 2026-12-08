@@ -18,6 +18,15 @@ Expect some minor breaking changes.
   - Relative file paths from pi are resolved against the session cwd before being emitted as ACP tool locations, which enables follow-along features in clients like Zed
   - For `edit`, `pi-acp` attempts to infer a 1-based line number from a unique `oldText` match in the pre-edit file snapshot and includes it in the emitted tool location when possible
   - For `edit`, `pi-acp` snapshots the file before the tool runs and emits an ACP **structured diff** (`oldText`/`newText`) on completion when possible
+- Concurrent sessions keep independent pi subprocesses alive within one ACP connection
+  - N open sessions keep N pi processes resident until the sessions close or the client disconnects
+  - `session/close` cancels pending turns and frees only that session, preserving its history
+  - Reloading the same session replaces its process and cancels its pending turns; disconnecting frees all active sessions
+  - An unexpected pi process exit rejects pending prompts instead of leaving them waiting
+- Failed prompts use the client's native ACP error presentation, including the provider's error reason
+  - Automatic retries show each attempt's error reason when available. They can recover before the prompt fails; cancellation remains a cancellation.
+  - A final failure clears queued prompts and allows a new prompt in the same session when pi is still running
+  - Zed displays these failures in its styled error callout, separate from assistant output
 - Session persistence
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
@@ -29,6 +38,7 @@ Expect some minor breaking changes.
   - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new` and `session/load`, and after a model switch
   - Requires a pi version whose `get_session_stats` response includes `contextUsage`; otherwise no usage is reported
   - Right after compaction pi may not have a trustworthy token count yet, so the client keeps the previous value until the next model response
+  - Includes pi's cumulative session cost (`get_session_stats` → `cost`) as `cost` in USD, the currency pi prices its models in (omitted while it is zero, as in pi's footer)
 - Skills are loaded by pi directly and are available in ACP sessions
 - (Zed) `pi-acp` emits “startup info” block into the session (pi version, context, skills, prompts, extensions - similar to `pi` in the terminal). You can disable it by setting `quietStartup: true` in pi settings (`~/.pi/agent/settings.json` or `<project>/.pi/settings.json`). When `quietStartup` is enabled, `pi-acp` will still emit a 'New version available' message if the installed pi version is outdated.
 - (Zed) Session history is supported in Zed starting with [`v0.225.0`](https://zed.dev/releases/preview/0.225.0). Session loading / history maps to pi's session files. Sessions can be resumed both in `pi` and in the ACP client.
@@ -146,8 +156,10 @@ You can add the environment variables in the Zed settings with:
 
 Loaded from:
 
-- User commands: `~/.pi/agent/prompts/**/*.md`
+- User commands: `$PI_CODING_AGENT_DIR/prompts/**/*.md` (default: `~/.pi/agent/prompts/**/*.md`)
 - Project commands: `<cwd>/.pi/prompts/**/*.md`
+
+`PI_CODING_AGENT_DIR` also selects the user prompts and extensions listed in startup info.
 
 #### 2) Built-in commands
 
