@@ -1414,36 +1414,53 @@ async function emitConfigOptionsUpdate(
   return configOptions
 }
 
+interface PiModelRef {
+  provider?: unknown
+  id?: unknown
+}
+
+/** Accepts the "provider/id" values we advertise, or a bare model id. */
 async function setSessionModel(proc: PiRpcProcess, requestedModelId: string): Promise<void> {
-  // Accept either:
-  //  - "provider/model" (preferred, matches how we advertise)
-  //  - "model" (fallback, resolve via available models)
-  let provider: string | null = null
-  let modelId: string | null = null
+  const requested = requestedModelId.trim()
 
-  if (requestedModelId.includes('/')) {
-    const [candidateProvider, ...rest] = requestedModelId.split('/')
-    provider = candidateProvider
-    modelId = rest.join('/')
-  } else {
-    modelId = requestedModelId
+  // Provider and model ids may both contain slashes, so match whole advertised values
+  // (trimmed as getModelState advertises them) instead of guessing where to split.
+  const key = (v: unknown) => String(v ?? '').trim()
+  const match = (models: Array<PiModelRef | null>): PiModelRef | undefined =>
+    models.find(m => m && `${key(m.provider)}/${key(m.id)}` === requested) ??
+    // A provider/model value must not resolve to another provider's model with the same id.
+    (requested.includes('/') ? undefined : models.find(m => m && key(m.id) === requested)) ??
+    undefined
+
+  let catalogError: unknown
+  let found: PiModelRef | undefined
+  try {
+    const data = (await proc.getAvailableModels()) as { models?: unknown } | null
+    found = match(Array.isArray(data?.models) ? data.models : [])
+  } catch (err) {
+    catalogError = err
   }
 
-  if (!provider) {
-    const data = (await proc.getAvailableModels()) as any
-    const models: any[] = Array.isArray(data?.models) ? data.models : []
-    const found = models.find(m => String(m?.id) === modelId)
-    if (found) {
-      provider = String(found.provider)
-      modelId = String(found.id)
-    }
+  if (!found) {
+    // getModelState also advertises the current model when the catalog lacks it.
+    const state = (await proc.getState().catch(() => null)) as { model?: PiModelRef | null } | null
+    if (state?.model && typeof state.model === 'object') found = match([state.model])
   }
 
-  if (!provider || !modelId) {
+  if (found) {
+    await proc.setModel(String(found.provider), String(found.id))
+    return
+  }
+
+  if (catalogError && !requested.includes('/')) throw catalogError
+
+  // Not advertised by pi: split at the first slash and let pi accept or reject it.
+  const separator = requested.indexOf('/')
+  if (separator < 1 || separator === requested.length - 1) {
     throw RequestError.invalidParams(`Unknown modelId: ${requestedModelId}`)
   }
 
-  await proc.setModel(provider, modelId)
+  await proc.setModel(requested.slice(0, separator), requested.slice(separator + 1))
 }
 
 function isSemver(v: string): boolean {
