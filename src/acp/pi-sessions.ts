@@ -1,5 +1,6 @@
-import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync, existsSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync, existsSync, type Stats } from 'node:fs'
 import { join, resolve, isAbsolute } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { promptToSessionTitle } from './translate/prompt.js'
 import { expandHome, getAgentDir } from './pi-settings.js'
 
@@ -64,8 +65,6 @@ function readFirstLine(path: string): string | null {
     const s = buf.subarray(0, n).toString('utf-8')
     const idx = s.indexOf('\n')
     return idx === -1 ? s.trim() : s.slice(0, idx).trim()
-  } catch {
-    return null
   } finally {
     try {
       closeSync(fd)
@@ -107,74 +106,42 @@ function parseSessionHeader(firstLine: string): { sessionId: string; cwd: string
   }
 }
 
+function parseSessionInfoName(line: string): string | null {
+  if (!line.includes('"session_info"')) return null
+  try {
+    const obj = JSON.parse(line.trim()) as any
+    return obj?.type === 'session_info' && typeof obj?.name === 'string' ? obj.name.trim() : null
+  } catch {
+    return null
+  }
+}
+
 function pickTitleFromTail(tail: string): string | null {
   // Try to find the *latest* session_info entry (stores the user-provided name).
-  // We scan backwards line-by-line.
   const lines = tail.split(/\r?\n/)
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i].trim()
-    if (!line) continue
-    try {
-      const obj = JSON.parse(line) as any
-      if (obj?.type === 'session_info' && typeof obj?.name === 'string') {
-        return obj.name.trim()
-      }
-    } catch {
-      // ignore
-    }
+    const name = parseSessionInfoName(lines[i])
+    if (name !== null) return name
   }
   return null
 }
 
-function scanSessionInfoNameFromFile(path: string): string | null {
-  // Fallback when the session_info entry is older than our tail window.
-  // Scan the whole file line-by-line and remember the last session_info.name.
+function scanLines(path: string, visit: (line: string) => boolean): void {
   const fd = openSync(path, 'r')
   try {
-    const buf = Buffer.alloc(256 * 1024)
+    const buf = Buffer.alloc(DEFAULT_HEAD_BYTES)
+    const decoder = new StringDecoder('utf8')
     let leftover = ''
     let offset = 0
-    let lastName: string | null = null
-
     while (true) {
       const n = readSync(fd, buf, 0, buf.length, offset)
       if (n <= 0) break
       offset += n
-
-      const chunk = leftover + buf.subarray(0, n).toString('utf8')
-      const lines = chunk.split(/\r?\n/)
+      const lines = (leftover + decoder.write(buf.subarray(0, n))).split(/\r?\n/)
       leftover = lines.pop() ?? ''
-
-      for (const line0 of lines) {
-        const line = line0.trim()
-        if (!line) continue
-        try {
-          const obj = JSON.parse(line) as any
-          if (obj?.type === 'session_info' && typeof obj?.name === 'string') {
-            lastName = obj.name.trim()
-          }
-        } catch {
-          // ignore
-        }
-      }
+      for (const line of lines) if (visit(line)) return
     }
-
-    // Best-effort: parse leftover if it was a full line without trailing newline.
-    const tailLine = leftover.trim()
-    if (tailLine) {
-      try {
-        const obj = JSON.parse(tailLine) as any
-        if (obj?.type === 'session_info' && typeof obj?.name === 'string') {
-          lastName = obj.name.trim()
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    return lastName
-  } catch {
-    return null
+    visit(leftover + decoder.end())
   } finally {
     try {
       closeSync(fd)
@@ -182,6 +149,16 @@ function scanSessionInfoNameFromFile(path: string): string | null {
       // ignore
     }
   }
+}
+
+function scanSessionInfoNameFromFile(path: string): string | null {
+  // Fallback when the session_info entry is older than our tail window.
+  let lastName: string | null = null
+  scanLines(path, line => {
+    lastName = parseSessionInfoName(line) ?? lastName
+    return false
+  })
+  return lastName
 }
 
 function pickUpdatedAtFromTail(tail: string): string | null {
@@ -223,55 +200,105 @@ function pickUpdatedAtFromTail(tail: string): string | null {
   return null
 }
 
-function pickFallbackTitleFromHead(path: string): string | null {
-  // Fallback to first user message.
+function titleFromUserMessage(line: string): string | null {
   try {
-    const raw = readFileSync(path, { encoding: 'utf8' })
-    const lines = raw.split(/\r?\n/)
-    for (const line0 of lines.slice(0, 2000)) {
-      const line = line0.trim()
-      if (!line) continue
-      try {
-        const obj = JSON.parse(line) as any
-        if (obj?.type === 'message' && obj?.message?.role === 'user') {
-          const content = obj?.message?.content
-          if (typeof content === 'string') {
-            const title = promptToSessionTitle([{ type: 'text', text: content }])
-            if (title) return title
-          }
-          if (Array.isArray(content)) {
-            const title = promptToSessionTitle(
-              content.filter(
-                (block: unknown): block is { type: 'text'; text: string } =>
-                  typeof block === 'object' &&
-                  block !== null &&
-                  'type' in block &&
-                  block.type === 'text' &&
-                  'text' in block &&
-                  typeof block.text === 'string'
-              )
-            )
-            if (title) return title
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  return null
-}
-
-export function readPiSessionTitle(path: string, tail?: string): string | null {
-  try {
-    const name = pickTitleFromTail(tail ?? readTail(path)) ?? scanSessionInfoNameFromFile(path)
-    return name || pickFallbackTitleFromHead(path)
+    const obj = JSON.parse(line.trim()) as any
+    if (obj?.type !== 'message' || obj?.message?.role !== 'user') return null
+    const content = obj?.message?.content
+    if (typeof content === 'string') return promptToSessionTitle([{ type: 'text', text: content }])
+    if (!Array.isArray(content)) return null
+    return promptToSessionTitle(
+      content.filter(
+        (block: unknown): block is { type: 'text'; text: string } =>
+          typeof block === 'object' &&
+          block !== null &&
+          'type' in block &&
+          block.type === 'text' &&
+          'text' in block &&
+          typeof block.text === 'string'
+      )
+    )
   } catch {
     return null
   }
+}
+
+function pickFallbackTitleFromHead(path: string): string | null {
+  // Fallback to first user message; stop reading as soon as it is found.
+  let title: string | null = null
+  let count = 0
+  scanLines(path, line => {
+    if (!line.trim()) return false
+    if (++count > 2000) return true
+    title = titleFromUserMessage(line) || null
+    return title !== null
+  })
+  return title
+}
+
+/** Throws on I/O errors so the session list does not cache a failed read. */
+function readTitle(path: string, tail: string): string | null {
+  const name = pickTitleFromTail(tail) ?? scanSessionInfoNameFromFile(path)
+  return name || pickFallbackTitleFromHead(path)
+}
+
+export function readPiSessionTitle(path: string): string | null {
+  try {
+    return readTitle(path, readTail(path))
+  } catch {
+    return null
+  }
+}
+
+type SessionListRead = { item: PiSessionListItem | null; complete: boolean }
+
+/** `undefined` when the header could not be read; `complete: false` when the tail or title could not. */
+function readSessionListItem(
+  file: string,
+  st: Stats,
+  previous: PiSessionListItem | null | undefined
+): SessionListRead | undefined {
+  let header: { sessionId: string; cwd: string } | null
+  try {
+    const first = readFirstLine(file)
+    header = first ? parseSessionHeader(first) : null
+  } catch {
+    return undefined
+  }
+  if (!header) return { item: null, complete: true }
+
+  const item: PiSessionListItem = {
+    sessionId: header.sessionId,
+    cwd: header.cwd,
+    title: null,
+    updatedAt: st.mtime.toISOString(),
+    sessionFile: file
+  }
+  try {
+    const tail = readTail(file)
+    item.updatedAt = pickUpdatedAtFromTail(tail) ?? item.updatedAt
+    item.title = readTitle(file, tail)
+    return { item, complete: true }
+  } catch {
+    // Still list the session, and read it again next time.
+    return { item: { ...item, title: previous?.title ?? null }, complete: false }
+  }
+}
+
+type CachedSessionListItem = {
+  ino: number
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+  item: PiSessionListItem | null
+}
+
+let listCache = new Map<string, CachedSessionListItem>()
+
+function isUnchanged(cached: CachedSessionListItem, st: Stats): boolean {
+  return (
+    cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size
+  )
 }
 
 export function listPiSessions(): PiSessionListItem[] {
@@ -279,42 +306,35 @@ export function listPiSessions(): PiSessionListItem[] {
   const files: string[] = []
   walkJsonlFiles(sessionsDir, files)
 
+  const nextCache = new Map<string, CachedSessionListItem>()
   const items: PiSessionListItem[] = []
 
   for (const file of files) {
-    const first = readFirstLine(file)
-    if (!first) continue
-    const header = parseSessionHeader(first)
-    if (!header) continue
-
-    let updatedAt: string | null = null
-
-    let title: string | null = null
+    let st: Stats
     try {
-      const tail = readTail(file)
-      title = readPiSessionTitle(file, tail)
-      updatedAt = pickUpdatedAtFromTail(tail)
+      st = statSync(file)
     } catch {
-      // ignore
+      continue
     }
 
-    // Fallback for updatedAt when we couldn't parse timestamps from tail.
-    if (!updatedAt) {
-      try {
-        updatedAt = statSync(file).mtime.toISOString()
-      } catch {
-        updatedAt = null
-      }
+    const hit = listCache.get(file)
+    if (hit && isUnchanged(hit, st)) {
+      nextCache.set(file, hit)
+      if (hit.item) items.push(hit.item)
+      continue
     }
 
-    items.push({
-      sessionId: header.sessionId,
-      cwd: header.cwd,
-      title,
-      updatedAt,
-      sessionFile: file
-    })
+    const read = readSessionListItem(file, st, hit?.item)
+    if (!read) continue
+    if (read.complete) {
+      nextCache.set(file, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, item: read.item })
+    } else if (hit) {
+      // Keep the stale entry for its title; its key no longer matches, so the next call retries.
+      nextCache.set(file, hit)
+    }
+    if (read.item) items.push(read.item)
   }
+  listCache = nextCache
 
   // Sort most recent first.
   items.sort((a, b) => {
