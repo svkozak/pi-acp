@@ -318,9 +318,10 @@ export class PiAcpSession {
   private unsubscribeEvents: () => void = () => {}
   private unsubscribeExit: () => void = () => {}
   private readonly turnQueue: QueuedTurn[] = []
-  // Track tool call statuses and ensure they are monotonic (pending -> in_progress -> completed).
-  // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
-  // and clients may hide progress if we ever downgrade back to `pending`.
+  // Status of each tool call reported to the client that has not finished yet. pi finishes
+  // streaming a call's arguments (toolcall_*) before tool_execution_start, so streamed calls are
+  // `pending` and executing ones `in_progress`, except while a dialog holds them (see
+  // withToolCallsHeldForDialog).
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
 
   // For ACP diff support: capture file contents before edit/write mutations,
@@ -382,6 +383,7 @@ export class PiAcpSession {
 
   private fail(error: Error): void {
     if (this.disposed || this.terminalError) return
+    this.failUnfinishedToolCalls()
     this.terminalError = toPromptError(error)
     this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
   }
@@ -639,6 +641,18 @@ export class PiAcpSession {
     })
   }
 
+  /**
+   * A call whose stream was aborted or failed is never executed, so pi sends no
+   * tool_execution_end for it. Close such calls once the run is over, or the client
+   * keeps showing them as running.
+   */
+  private failUnfinishedToolCalls(): void {
+    for (const toolCallId of [...this.currentToolCalls.keys()]) {
+      this.emit({ sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' })
+      this.cleanupToolCall(toolCallId)
+    }
+  }
+
   private cleanupToolCall(toolCallId: string): void {
     this.currentToolCalls.delete(toolCallId)
     this.toolCallsAwaitingOutput.delete(toolCallId)
@@ -762,7 +776,7 @@ export class PiAcpSession {
 
             const locations = ame.type === 'toolcall_end' ? toToolCallLocations(rawInput, this.cwd) : undefined
             const existingStatus = this.currentToolCalls.get(toolCallId)
-            // IMPORTANT: never downgrade status (e.g. if we already marked in_progress via tool_execution_start).
+            // Keep the status already reported for this call.
             const status = existingStatus ?? 'pending'
 
             if (isBashTool(toolName)) {
@@ -1068,6 +1082,7 @@ export class PiAcpSession {
       }
 
       case 'agent_settled': {
+        this.failUnfinishedToolCalls()
         if (this.pendingTurn) this.settleTurnGuarded(this.pendingTurn)
         break
       }
