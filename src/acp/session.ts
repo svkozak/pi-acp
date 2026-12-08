@@ -93,6 +93,15 @@ function toUsageUpdate(stats: PiSessionStats | null | undefined): SessionUpdate 
   return { sessionUpdate: 'usage_update', used, size, cost: { amount: cost, currency: 'USD' } }
 }
 
+async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([promise, new Promise<void>(resolve => (timer = setTimeout(resolve, ms)))])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * ACP has no neutral option kind, so a declining label (No, Cancel, Deny…) must be `reject_once`;
  * stamping every option `allow_once` tells the host a "No" is an approval. Only a leading decline
@@ -338,6 +347,13 @@ export class PiAcpSession {
   // before completing a `session/prompt` request.
   private lastEmit: Promise<void> = Promise.resolve()
 
+  private lastUsageUpdate: string | null = null
+  private usageRequestsRunning = false
+  private usageWaiters: Array<() => void> = []
+  // Bumped when the context changes; a stats request started at the current version is current.
+  private usageVersion = 0
+  private currentUsageRequest: { version: number; done: Promise<void> } | null = null
+
   constructor(opts: {
     sessionId: string
     cwd: string
@@ -537,22 +553,64 @@ export class PiAcpSession {
   }
 
   /**
-   * Best-effort: publish the real pi context-window occupancy as ACP `usage_update`.
-   * Queued updates are flushed even when the stats query fails or times out, so callers
-   * can await this before resolving `session/prompt`.
+   * Best-effort: publish the real pi context-window occupancy as ACP `usage_update`, even if it
+   * is unchanged. Queued updates are flushed even when the stats query fails or times out, so
+   * callers can await this before resolving `session/prompt`.
    */
   async publishContextUsage(): Promise<void> {
+    // Callers publish after changes pi reports no event for, such as a model switch, so don't
+    // reuse a request already in flight.
+    this.usageVersion++
+    this.lastUsageUpdate = null
+    await waitAtMost(this.refreshContextUsage(), SESSION_STATS_TIMEOUT_MS)
+    await this.flushEmits()
+  }
+
+  /**
+   * Fetch fresh stats and publish them if they changed. This also runs as each message of a turn
+   * ends, so clients see usage grow with each prompt, response and tool result; pi persists a
+   * message before its `message_end` reaches us, so the stats include it. Requests run one at a
+   * time, so results can't arrive out of order. A caller shares the request in flight if no message
+   * ended since it started, and otherwise the next one.
+   */
+  private refreshContextUsage(): Promise<void> {
+    const current = this.currentUsageRequest
+    if (current && current.version === this.usageVersion) return current.done
+    const done = new Promise<void>(resolve => this.usageWaiters.push(resolve))
+    if (!this.usageRequestsRunning) void this.runUsageRequests()
+    return done
+  }
+
+  private async runUsageRequests(): Promise<void> {
+    this.usageRequestsRunning = true
+    try {
+      while (this.usageWaiters.length) {
+        const waiters = this.usageWaiters.splice(0)
+        if (!this.disposed && !this.terminalError) {
+          const done = this.publishUsageIfChanged()
+          this.currentUsageRequest = { version: this.usageVersion, done }
+          await done
+          this.currentUsageRequest = null
+        }
+        for (const resolve of waiters) resolve()
+      }
+    } finally {
+      this.usageRequestsRunning = false
+    }
+  }
+
+  private async publishUsageIfChanged(): Promise<void> {
     try {
       // Older/stubbed pi processes may not expose the stats RPC at all.
-      if (typeof this.proc.getSessionStats === 'function') {
-        const update = toUsageUpdate(await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS))
-        if (update) this.emit(update)
-      }
+      if (typeof this.proc.getSessionStats !== 'function') return
+      const update = toUsageUpdate(await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS))
+      const key = update && JSON.stringify(update)
+      if (!update || key === this.lastUsageUpdate) return
+      this.lastUsageUpdate = key
+      this.emit(update)
     } catch {
       // Context usage is auxiliary; never fail or delay the turn because of it.
     }
-
-    await this.flushEmits()
   }
 
   // Settling can start the next queued turn. If that throws, fail the session loudly rather than
@@ -564,8 +622,10 @@ export class PiAcpSession {
   private async settleTurn(turn: PendingTurn, handled = false): Promise<void> {
     if (this.pendingTurn !== turn || (handled && turn.modelStarted)) return
 
-    // Deliver pi events and context usage before settling the ACP request.
-    await this.publishContextUsage()
+    // Deliver pi events and context usage before settling the ACP request. A refresh may already
+    // be in flight, so bound the whole wait rather than each request.
+    await waitAtMost(this.refreshContextUsage(), SESSION_STATS_TIMEOUT_MS)
+    await this.flushEmits()
     if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
     if (handled && turn.modelStarted) return
     if (!this.cancelRequested && turn.error) {
@@ -689,6 +749,8 @@ export class PiAcpSession {
 
     switch (type) {
       case 'message_end': {
+        this.usageVersion++
+        void this.refreshContextUsage()
         const message = ev.message
         if (
           !this.pendingTurn ||
@@ -1030,6 +1092,7 @@ export class PiAcpSession {
 
       case 'compaction_end':
       case 'auto_compaction_end': {
+        this.usageVersion++
         if (ev.reason === 'manual') break
         if (ev.aborted === true) {
           if (this.pendingTurn) this.pendingTurn.error = toPromptError('Compaction was cancelled.')
