@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { rm } from 'node:fs/promises'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 
 function writeFakePi(root: string): string {
@@ -60,8 +61,7 @@ test('PiRpcProcess passes distinct session paths intact to the pi launcher', asy
   } finally {
     if (previousTestVar === undefined) delete process.env.PI_ACP_PATH_TEST
     else process.env.PI_ACP_PATH_TEST = previousTestVar
-    await new Promise(resolve => setTimeout(resolve, 50))
-    rmSync(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -86,8 +86,7 @@ test(
       assert.equal(readFileSync(sessionPath, 'utf8'), 'started\n')
     } finally {
       Object.defineProperty(process, 'platform', { value: originalPlatform })
-      await new Promise(resolve => setTimeout(resolve, 50))
-      rmSync(root, { recursive: true, force: true })
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
     }
   }
 )

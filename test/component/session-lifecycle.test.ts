@@ -7,6 +7,8 @@ import { PiAcpAgent } from '../../src/acp/agent.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { writeFakePiCommand } from '../helpers/fake-pi-command.js'
+import { rm } from 'node:fs/promises'
 
 class LifecycleProcess extends FakePiRpcProcess {
   disposed = false
@@ -91,18 +93,15 @@ for (const operation of ['new', 'load'] as const) {
 test('acknowledged prompt and queued prompt reject when the real subprocess exits', { timeout: 3000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-exit-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const command = join(root, 'pi')
-  writeFileSync(
-    command,
-    `#!/usr/bin/env node
-const readline = require('node:readline');
+  const command = writeFakePiCommand(
+    root,
+    `const readline = require('node:readline');
 readline.createInterface({input: process.stdin}).on('line', line => {
   const cmd = JSON.parse(line);
   process.stdout.write(JSON.stringify({type: 'response', id: cmd.id, command: cmd.type, success: true, data: {}}) + '\\n');
   if (cmd.type === 'abort') process.exitCode = 7, process.stdin.destroy();
 });
-`,
-    { mode: 0o755 }
+`
   )
   const proc = await PiRpcProcess.spawn({ cwd: root, piCommand: command })
   t.after(() => proc.dispose())
@@ -165,13 +164,11 @@ test('client disconnect terminates all Pi subprocesses', { timeout: 5000 }, asyn
   const { spawn } = await import('node:child_process')
   const { createInterface } = await import('node:readline')
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-disconnect-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  const command = join(root, 'pi')
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
   const exits = join(root, 'exits')
-  writeFileSync(
-    command,
-    `#!${process.execPath}
-if (process.argv.includes('--version')) process.exit(0);
+  const command = writeFakePiCommand(
+    root,
+    `if (process.argv.includes('--version')) process.exit(0);
 const fs = require('node:fs');
 process.on('SIGTERM', () => { fs.appendFileSync(${JSON.stringify(exits)}, process.pid + '\\n'); process.exit(0); });
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
@@ -179,8 +176,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const data = cmd.type === 'get_available_models' ? {models: [{provider: 'test', id: 'model'}]} : cmd.type === 'get_available_thinking_levels' ? {levels: ['medium']} : {sessionId: String(process.pid), thinkingLevel: 'medium'};
   process.stdout.write(JSON.stringify({type: 'response', id: cmd.id, command: cmd.type, success: true, data}) + '\\n');
 });
-`,
-    { mode: 0o755 }
+`
   )
   const adapter = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: process.cwd(),
@@ -216,6 +212,16 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   const closed = new Promise<void>(resolve => adapter.once('exit', () => resolve()))
   adapter.stdin.end()
   await closed
+  // Windows has no catchable SIGTERM, and with a `.cmd` launcher the adapter's child is cmd.exe,
+  // so there only check that every pi process is gone.
+  const isAlive = (pid: number) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
   for (let attempt = 0; attempt < 100; attempt++) {
     let terminated: number[] = []
     try {
@@ -223,8 +229,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     } catch {
       /* waiting for SIGTERM */
     }
-    if (pids.every(pid => terminated.includes(pid))) return
+    if (process.platform === 'win32' ? !pids.some(isAlive) : pids.every(pid => terminated.includes(pid))) return
     await new Promise(resolve => setTimeout(resolve, 10))
   }
-  assert.fail('all Pi subprocesses must receive SIGTERM on disconnect')
+  assert.fail('all Pi subprocesses must terminate on disconnect')
 })

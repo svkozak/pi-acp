@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import * as readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import crossSpawn from 'cross-spawn'
 import { getPiCommand, shouldUseShellForPiCommand } from './command.js'
@@ -22,6 +23,27 @@ const ANSI_ESCAPE_REGEX = new RegExp(
   `[${ESC}${CSI}][[\\]()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]`,
   'g'
 )
+
+const STDERR_TAIL_LINES = 10
+const STDERR_DRAIN_TIMEOUT_MS = 250
+
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+let stderrErrorsIgnored = false
+
+/** Best effort: a closed or broken adapter stderr must not take the adapter down. */
+function writeStderr(text: string): void {
+  if (!stderrErrorsIgnored) {
+    process.stderr.on('error', () => {})
+    stderrErrorsIgnored = true
+  }
+  if (process.stderr.destroyed || !process.stderr.writable) return
+  try {
+    process.stderr.write(text)
+  } catch {
+    // ignore
+  }
+}
 
 function stripAnsi(s: string): string {
   // Basic ANSI escape stripping (colors, cursor movement, etc.)
@@ -112,11 +134,25 @@ export class PiRpcProcess {
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
   private readonly preludeLines: string[] = []
+  private readonly stderrTail: string[] = []
   private terminalError: Error | null = null
   private exitHandlers: Array<(error: Error) => void> = []
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
+
+    // pi reports extension load failures and other diagnostics on stderr. Tag each line with
+    // pi's pid so output from concurrent sessions stays apart in the host's log.
+    const stderrTag = `[pi ${child.pid ?? '?'}]`
+    const stderrLines = readline.createInterface({ input: child.stderr })
+    stderrLines.on('line', line => {
+      const cleaned = stripAnsi(line).trimEnd()
+      if (!cleaned) return
+      writeStderr(`${stderrTag} ${cleaned}\n`)
+      this.stderrTail.push(cleaned)
+      if (this.stderrTail.length > STDERR_TAIL_LINES) this.stderrTail.shift()
+    })
+    const stderrDrained = new Promise<void>(resolve => stderrLines.once('close', resolve))
 
     // Pi RPC uses strict LF-only JSONL framing. Node readline also splits on
     // U+2028/U+2029 which are valid inside JSON strings, corrupting the stream.
@@ -134,9 +170,13 @@ export class PiRpcProcess {
         msg = JSON.parse(line)
       } catch {
         // pi may emit a human-readable prelude on stdout before NDJSON starts.
-        // Capture it so the ACP adapter can surface it on session start.
+        // Capture it so the ACP adapter can surface it on session start, and forward any
+        // non-JSON line to stderr, where ACP hosts record diagnostics.
         const cleaned = stripAnsi(String(line)).trimEnd()
-        if (cleaned) this.preludeLines.push(cleaned)
+        if (cleaned) {
+          this.preludeLines.push(cleaned)
+          writeStderr(`${stderrTag} ${cleaned}\n`)
+        }
         return
       }
 
@@ -174,11 +214,30 @@ export class PiRpcProcess {
       if (line) onLine(line)
     })
 
+    // pi's last stderr lines usually say why it stopped (e.g. an extension failed to load), so
+    // add them to the error. 'exit' can fire before they are read, and a write to pi's closed
+    // stdin can fail before 'exit', so wait briefly for stderr to drain and prefer the exit status.
+    let exitReason: string | undefined
+    let stdinError: Error | undefined
+    let finishing = false
+    const finishWithStderrTail = () => {
+      if (finishing) return
+      finishing = true
+      void Promise.race([stderrDrained, delay(STDERR_DRAIN_TIMEOUT_MS)]).then(() => {
+        const reason = exitReason ?? stdinError?.message ?? 'pi process exited'
+        const tail = this.stderrTail.length ? `:\n${this.stderrTail.join('\n')}` : ''
+        this.finish(new Error(`${reason}${tail}`, { cause: stdinError }))
+      })
+    }
     child.on('exit', (code, signal) => {
-      this.finish(new Error(`pi process exited (code=${code}, signal=${signal})`))
+      exitReason = `pi process exited (code=${code}, signal=${signal})`
+      finishWithStderrTail()
+    })
+    child.stdin.on('error', err => {
+      stdinError = err
+      finishWithStderrTail()
     })
     child.on('error', err => this.finish(err))
-    child.stdin.on('error', err => this.finish(err))
   }
 
   static async spawn(params: SpawnParams): Promise<PiRpcProcess> {
@@ -235,10 +294,6 @@ export class PiRpcProcess {
 
       throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code, cause: e })
     }
-
-    child.stderr.on('data', () => {
-      // leave stderr untouched; ACP clients may capture it.
-    })
 
     const proc = new PiRpcProcess(child)
 
