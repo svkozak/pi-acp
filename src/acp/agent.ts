@@ -1418,32 +1418,44 @@ async function setSessionModel(proc: PiRpcProcess, requestedModelId: string): Pr
   // Accept either:
   //  - "provider/model" (preferred, matches how we advertise)
   //  - "model" (fallback, resolve via available models)
-  let provider: string | null = null
-  let modelId: string | null = null
-
-  if (requestedModelId.includes('/')) {
-    const [candidateProvider, ...rest] = requestedModelId.split('/')
-    provider = candidateProvider
-    modelId = rest.join('/')
-  } else {
-    modelId = requestedModelId
-  }
-
-  if (!provider) {
-    const data = (await proc.getAvailableModels()) as any
-    const models: any[] = Array.isArray(data?.models) ? data.models : []
-    const found = models.find(m => String(m?.id) === modelId)
-    if (found) {
-      provider = String(found.provider)
-      modelId = String(found.id)
+  //
+  // Either half may contain a slash — model ids like "google/gemma-3-12b" are
+  // common, and a provider id is whatever the extension registering it chose —
+  // so resolve against the catalog rather than guessing where the split falls.
+  // Keys are trimmed the same way getModelState advertises them.
+  let catalogError: unknown
+  const models = await (async (): Promise<any[]> => {
+    try {
+      const data = (await proc.getAvailableModels()) as any
+      return Array.isArray(data?.models) ? data.models : []
+    } catch (err) {
+      // Without a catalog, a provider/model value can still be passed through to pi below.
+      catalogError = err
+      return []
     }
+  })()
+  const provider = (m: any) => String(m?.provider ?? '').trim()
+  const id = (m: any) => String(m?.id ?? '').trim()
+  const found =
+    models.find(m => `${provider(m)}/${id(m)}` === requestedModelId) ??
+    // A bare id only; a provider/model value must not resolve to another provider's model.
+    (requestedModelId.includes('/') ? undefined : models.find(m => id(m) === requestedModelId))
+
+  if (found) {
+    await proc.setModel(String(found.provider), String(found.id))
+    return
   }
 
-  if (!provider || !modelId) {
+  if (catalogError && !requestedModelId.includes('/')) throw catalogError
+
+  // Not advertised by pi. Split at the first slash so the rejection still comes
+  // from pi rather than from a guess made here.
+  const separator = requestedModelId.indexOf('/')
+  if (separator < 1 || separator === requestedModelId.length - 1) {
     throw RequestError.invalidParams(`Unknown modelId: ${requestedModelId}`)
   }
 
-  await proc.setModel(provider, modelId)
+  await proc.setModel(requestedModelId.slice(0, separator), requestedModelId.slice(separator + 1))
 }
 
 function isSemver(v: string): boolean {
