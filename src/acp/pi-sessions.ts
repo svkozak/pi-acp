@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync, existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join, resolve, isAbsolute } from 'node:path'
 import { promptToSessionTitle } from './translate/prompt.js'
+import { expandHome, getAgentDir } from './pi-settings.js'
 
 export type PiSessionListItem = {
   sessionId: string
@@ -14,12 +14,6 @@ export type PiSessionListItem = {
 const DEFAULT_TAIL_BYTES = 256 * 1024
 const DEFAULT_HEAD_BYTES = 64 * 1024
 
-function getPiAgentDir(): string {
-  // pi supports overriding config dir via PI_CODING_AGENT_DIR.
-  // See pi README.
-  return process.env.PI_CODING_AGENT_DIR ? resolve(process.env.PI_CODING_AGENT_DIR) : join(homedir(), '.pi', 'agent')
-}
-
 function readSessionDirFromSettings(agentDir: string): string | null {
   const settingsPath = join(agentDir, 'settings.json')
   try {
@@ -31,14 +25,15 @@ function readSessionDirFromSettings(agentDir: string): string | null {
     const sessionDir = (data as Record<string, unknown>).sessionDir
     if (typeof sessionDir !== 'string' || !sessionDir.trim()) return null
 
-    return isAbsolute(sessionDir) ? sessionDir : resolve(agentDir, sessionDir)
+    const dir = expandHome(sessionDir)
+    return isAbsolute(dir) ? dir : resolve(agentDir, dir)
   } catch {
     return null
   }
 }
 
 export function getPiSessionsDir(): string {
-  const agentDir = getPiAgentDir()
+  const agentDir = getAgentDir()
   return readSessionDirFromSettings(agentDir) ?? join(agentDir, 'sessions')
 }
 
