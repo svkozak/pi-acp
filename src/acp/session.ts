@@ -1188,12 +1188,18 @@ export class PiAcpSession {
       }
 
       case 'extension_error': {
-        // pi's terminal shows these too, e.g. when an extension command's handler throws.
-        const path = stringProp(ev, 'extensionPath') ?? 'unknown'
+        const source = stringProp(ev, 'extensionPath') ?? 'unknown'
         const error = stringProp(ev, 'error') ?? 'unknown error'
+        // pi puts `command:<name>` in extensionPath for a failed command and the SKILL.md path for a skill.
+        const text =
+          ev.event === 'command'
+            ? `/${source.replace(/^command:/, '')} failed: ${error}`
+            : ev.event === 'skill_expansion'
+              ? `Skill "${source}" could not be loaded: ${error}`
+              : `Extension "${source}" error: ${error}`
         this.emit({
           sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: `\n\nExtension "${path}" error: ${error}\n\n` },
+          content: { type: 'text', text: `\n\n${text}\n\n` },
           _meta: { piAcp: { notify: { level: 'error' } } }
         })
         break

@@ -55,14 +55,24 @@ test('PiAcpSession: shows custom messages an extension asks pi to display', asyn
   assert.deepEqual(messageText(conn), ['\n\npong\n\n', '\n\npong again\n\n'])
 })
 
-test('PiAcpSession: shows extension errors, such as a failing extension command', async () => {
+test('PiAcpSession: shows extension errors, naming a failed command or skill', async () => {
   const { conn, proc } = newSession()
-  proc.emit({ type: 'extension_error', extensionPath: '/ext/deploy.ts', event: 'command', error: 'missing config' })
+  const error = (event: string, extensionPath: string) =>
+    proc.emit({ type: 'extension_error', extensionPath, event, error: 'boom' })
+  error('command', 'command:deploy')
+  error('skill_expansion', '/skills/foo/SKILL.md')
+  error('tool_call', '/ext/guard.ts')
   await new Promise(resolve => setImmediate(resolve))
-  const update = conn.updates.map(u => u.update).find(u => u.sessionUpdate === 'agent_message_chunk')
-  assert.deepEqual(update, {
-    sessionUpdate: 'agent_message_chunk',
-    content: { type: 'text', text: '\n\nExtension "/ext/deploy.ts" error: missing config\n\n' },
-    _meta: { piAcp: { notify: { level: 'error' } } }
-  })
+  const updates = conn.updates.map(u => u.update)
+  assert.deepEqual(
+    updates.map(u =>
+      u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text' ? u.content.text.trim() : ''
+    ),
+    [
+      '/deploy failed: boom',
+      'Skill "/skills/foo/SKILL.md" could not be loaded: boom',
+      'Extension "/ext/guard.ts" error: boom'
+    ]
+  )
+  assert.ok(updates.every(u => u.sessionUpdate === 'agent_message_chunk' && u._meta?.piAcp))
 })
