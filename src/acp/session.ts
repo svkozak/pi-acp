@@ -371,6 +371,17 @@ export class PiAcpSession {
   // Ensure `session/update` notifications are sent in order and can be awaited
   // before completing a `session/prompt` request.
   private lastEmit: Promise<void> = Promise.resolve()
+  private emitQueueDepth = 0
+  private deliveryLatencyMs: number | null = null
+  private deltaBuffer: {
+    sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk'
+    text: string
+  } | null = null
+  private deltaFlushTimer: ReturnType<typeof setTimeout> | null = null
+
+  private static readonly deltaFlushMinMs = 100
+  private static readonly deltaFlushMaxMs = 250
+  private static readonly deltaFlushMaxChars = 16 * 1024
 
   private lastUsageUpdate: string | null = null
   private usageRequestsRunning = false
@@ -568,25 +579,82 @@ export class PiAcpSession {
     }
   }
 
-  private emit(update: SessionUpdate): void {
+  private emitImmediate(update: SessionUpdate): void {
     if (this.disposed) return
     // Serialize update delivery.
+    this.emitQueueDepth += 1
     this.lastEmit = this.lastEmit
-      .then(() =>
-        this.disposed
-          ? undefined
-          : this.conn.sessionUpdate({
-              sessionId: this.sessionId,
-              update
-            })
-      )
+      .then(async () => {
+        if (this.disposed) return
+        const startedAt = Date.now()
+        await this.conn.sessionUpdate({
+          sessionId: this.sessionId,
+          update
+        })
+        const elapsed = Date.now() - startedAt
+        this.deliveryLatencyMs =
+          this.deliveryLatencyMs === null ? elapsed : this.deliveryLatencyMs * 0.75 + elapsed * 0.25
+      })
       .catch(() => {
         // Ignore notification errors (client may have gone away). We still want
         // prompt completion.
       })
+      .finally(() => {
+        this.emitQueueDepth = Math.max(0, this.emitQueueDepth - 1)
+      })
+  }
+
+  private deltaFlushDelayMs(): number {
+    // Adapt to both queued notifications and slow delivery. This keeps fast
+    // clients responsive while preventing token-rate producers from creating
+    // an unbounded promise and transport backlog.
+    const pressure = Math.max(this.emitQueueDepth, Math.ceil((this.deliveryLatencyMs ?? 0) / 20))
+    return Math.min(PiAcpSession.deltaFlushMaxMs, PiAcpSession.deltaFlushMinMs * Math.max(1, pressure))
+  }
+
+  private flushDeltaBuffer(): void {
+    if (this.deltaFlushTimer) {
+      clearTimeout(this.deltaFlushTimer)
+      this.deltaFlushTimer = null
+    }
+    const buffered = this.deltaBuffer
+    this.deltaBuffer = null
+    if (!buffered) return
+    this.emitImmediate({
+      sessionUpdate: buffered.sessionUpdate,
+      content: { type: 'text', text: buffered.text } satisfies ContentBlock
+    })
+  }
+
+  private emitDelta(sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk', text: string): void {
+    if (!text) return
+    if (this.deltaBuffer && this.deltaBuffer.sessionUpdate !== sessionUpdate) this.flushDeltaBuffer()
+    // An idle stream sends its first delta at once; deltas within the following window are batched.
+    if (!this.deltaBuffer && !this.deltaFlushTimer && this.emitQueueDepth === 0) {
+      this.emitImmediate({ sessionUpdate, content: { type: 'text', text } satisfies ContentBlock })
+      this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs())
+      return
+    }
+    if (!this.deltaBuffer) this.deltaBuffer = { sessionUpdate, text: '' }
+    this.deltaBuffer.text += text
+    if (this.deltaBuffer.text.length >= PiAcpSession.deltaFlushMaxChars) {
+      this.flushDeltaBuffer()
+      return
+    }
+    if (!this.deltaFlushTimer) {
+      this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs())
+    }
+  }
+
+  private emit(update: SessionUpdate): void {
+    // Structured events are ordering boundaries. Flush all preceding model
+    // text before queueing the event, then start a fresh delta batch afterward.
+    this.flushDeltaBuffer()
+    this.emitImmediate(update)
   }
 
   private async flushEmits(): Promise<void> {
+    this.flushDeltaBuffer()
     await this.lastEmit
   }
 
@@ -860,10 +928,7 @@ export class PiAcpSession {
         if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
           if (this.answerShown || !this.messageHasThinking || this.answerHoldMs === 0) {
             this.answerShown = true
-            this.emit({
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text: ame.delta } satisfies ContentBlock
-            })
+            this.emitDelta('agent_message_chunk', ame.delta)
           } else {
             if (!this.heldAnswer) {
               this.heldAnswerIndex = typeof ame.contentIndex === 'number' ? ame.contentIndex : undefined
@@ -883,10 +948,7 @@ export class PiAcpSession {
             this.heldAnswerIndex !== undefined &&
             ame.contentIndex > this.heldAnswerIndex
           if (newBlock) this.releaseAnswer()
-          this.emit({
-            sessionUpdate: 'agent_thought_chunk',
-            content: { type: 'text', text: ame.delta } satisfies ContentBlock
-          })
+          this.emitDelta('agent_thought_chunk', ame.delta)
           // Late reasoning is still arriving: keep holding the answer.
           if (this.answerHoldTimer) this.holdAnswer()
           break
@@ -1363,6 +1425,8 @@ export class PiAcpSession {
     ev: PiRpcEvent,
     options: PermissionOption[]
   ): Promise<PermissionResponse | null> {
+    // Show the text leading up to the dialog before the dialog itself.
+    await this.flushEmits()
     try {
       return await this.conn.requestPermission({
         sessionId: this.sessionId,

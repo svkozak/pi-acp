@@ -7,6 +7,9 @@ import { PiAcpSession } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
+// Assistant text and reasoning deltas are batched for 100-250 ms before they are sent.
+const afterDeltaWindow = () => new Promise(r => setTimeout(r, 270))
+
 test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -25,7 +28,7 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
     assistantMessageEvent: { type: 'text_delta', delta: 'hi' }
   })
 
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
@@ -53,7 +56,7 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
     assistantMessageEvent: { type: 'thinking_delta', delta: 'thinking...' }
   })
 
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
@@ -62,6 +65,61 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
     content: { type: 'text', text: 'thinking...' }
   })
 })
+
+test('PiAcpSession: sends the first delta at once and coalesces the burst that follows', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  for (const delta of ['one', ' ', 'two', ' ', 'three']) {
+    proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta } })
+  }
+  await new Promise(r => setTimeout(r, 0))
+  assert.deepEqual(chunkTexts(conn), ['one'])
+
+  await afterDeltaWindow()
+  assert.deepEqual(chunkTexts(conn), ['one', ' two three'])
+})
+
+test('PiAcpSession: batches deltas while slow ACP delivery applies backpressure', async () => {
+  const conn = new FakeAgentSideConnection()
+  conn.sessionUpdateDelayMs = 80
+  const proc = new FakePiRpcProcess()
+  const session = newSession(conn, proc)
+
+  const turn = session.prompt('go')
+  proc.emit({ type: 'agent_start' })
+  for (let i = 0; i < 40; i++) {
+    proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: `${i},` } })
+    await new Promise(r => setTimeout(r, 5))
+  }
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'end_turn')
+
+  const chunks = chunkTexts(conn)
+  assert.ok(chunks.length < 10, `expected fewer than 10 coalesced chunks, got ${chunks.length}`)
+  assert.equal(chunks.join(''), Array.from({ length: 40 }, (_, i) => `${i},`).join(''))
+})
+
+test('PiAcpSession: text streamed before an extension dialog reaches the client first', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'Pick ' } })
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'one:' } })
+  proc.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Pick', options: ['a', 'b'] })
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.equal(conn.permissionRequests.length, 1)
+  assert.equal(chunkTexts(conn).join(''), 'Pick one:')
+})
+
+function chunkTexts(conn: FakeAgentSideConnection): string[] {
+  return conn.updates.flatMap(({ update }) =>
+    update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' ? [update.content.text] : []
+  )
+}
 
 function withThinkHoldMs(t: { after: (fn: () => void) => void }, value: string): void {
   const prev = process.env.PI_ACP_THINK_HOLD_MS
@@ -94,7 +152,7 @@ const assistantStart = { type: 'message_start', message: { role: 'assistant', co
 const assistantEnd = { type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'stop' } }
 
 test('PiAcpSession: keeps reasoning that arrives after the answer started in one thought block', async t => {
-  withThinkHoldMs(t, '8')
+  withThinkHoldMs(t, '500')
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
   newSession(conn, proc)
@@ -103,13 +161,13 @@ test('PiAcpSession: keeps reasoning that arrives after the answer started in one
   proc.emit(thinking('think1'))
   proc.emit(text('There are '))
   proc.emit(thinking(' reasoning'))
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
   assert.deepEqual(chunkBlocks(conn), ['thought:think1 reasoning'])
 
   // Released after the hold; later text streams directly.
-  await new Promise(r => setTimeout(r, 30))
+  await new Promise(r => setTimeout(r, 300))
   proc.emit(text("3 r's"))
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
   assert.deepEqual(chunkBlocks(conn), ['thought:think1 reasoning', "text:There are 3 r's"])
 })
 
@@ -149,7 +207,7 @@ test('PiAcpSession: a new thinking block after the held answer text releases it 
   proc.emit(delta('thinking_delta', 0, ' late'))
   proc.emit(delta('thinking_delta', 2, 'C'))
   proc.emit(delta('text_delta', 3, 'D'))
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.deepEqual(chunkBlocks(conn), ['thought:A late', 'text:B', 'thought:C', 'text:D'])
 })
@@ -207,7 +265,7 @@ test('PiAcpSession: releases held answer text when the turn settles', async t =>
   proc.emit(assistantStart)
   proc.emit(thinking('think'))
   proc.emit(text('There are '))
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
   assert.deepEqual(chunkBlocks(conn), ['thought:think'])
   proc.emit({ type: 'agent_settled' })
 
@@ -223,7 +281,7 @@ test('PiAcpSession: PI_ACP_THINK_HOLD_MS=0 streams answer text without holding',
 
   proc.emit(thinking('think'))
   proc.emit(text('now'))
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.deepEqual(chunkBlocks(conn), ['thought:think', 'text:now'])
 })
@@ -844,7 +902,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
   proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 2000 } as any)
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'after' } })
 
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.deepEqual(
     conn.updates.map(u => u.update),
