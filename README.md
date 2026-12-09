@@ -157,7 +157,7 @@ You can add the environment variable in the Zed settings with:
 - Skill commands as `/skill:skill-name` (hidden from the list when `enableSkillCommands` is `false` in pi settings)
 - Extension commands. Messages an extension sends with `display: true` appear in the chat.
 
-`PI_CODING_AGENT_DIR` also selects the user prompts and extensions listed in startup info.
+The startup info likewise lists the skills and prompt templates pi actually loaded, so project trust and pi settings apply. `PI_CODING_AGENT_DIR` selects the user extensions listed there.
 
 #### 2) Built-in commands
 

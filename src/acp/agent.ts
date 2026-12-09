@@ -48,13 +48,13 @@ import {
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
 import { parseCommandArgs } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
-import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
+import { parsePiCommands, toAvailableCommands, type PiCommand } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
-import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
-import { join, dirname, basename, resolve } from 'node:path'
+import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
 import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
@@ -108,6 +108,15 @@ function builtinAvailableCommands(): AvailableCommand[] {
       description: 'Show pi changelog'
     }
   ]
+}
+
+/** Lists pi's extension commands, prompt templates and skills; null if pi can't. */
+async function listPiCommands(proc: PiRpcProcess): Promise<PiCommand[] | null> {
+  try {
+    return parsePiCommands(await proc.getCommands())
+  } catch {
+    return null
+  }
 }
 
 function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableCommand[] {
@@ -311,8 +320,11 @@ export class PiAcpAgent implements ACPAgent {
     let availableModels: any = null
     let stateErr: unknown = null
     let availableModelsErr: unknown = null
+    // null when pi can't list its commands: the startup info then omits skills and prompts.
+    const piCommandsPromise = listPiCommands(session.proc)
 
     await Promise.all([
+      piCommandsPromise,
       session.proc
         .getState()
         .then(s => {
@@ -373,6 +385,7 @@ export class PiAcpAgent implements ACPAgent {
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
     }
     const { configOptions, models, modes } = configuration
+    const piCommands = await piCommandsPromise
 
     const quietStartup = getQuietStartup(params.cwd)
     const checkForUpdates = isUpdateCheckEnabled()
@@ -388,6 +401,7 @@ export class PiAcpAgent implements ACPAgent {
         : ''
       : buildStartupInfo({
           cwd: params.cwd,
+          piCommands,
           piVersion,
           updateNotice
         })
@@ -418,30 +432,29 @@ export class PiAcpAgent implements ACPAgent {
         // Publish real context usage now that the client knows the sessionId (clients ignore
         // notifications for unknown sessions), so the window size is correct before the first prompt.
         await session.publishContextUsage()
-
-        let commands: AvailableCommand[] = []
-        try {
-          const pi = await session.proc.getCommands()
-          commands = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: true
-          }).commands
-        } catch {
-          // Built-in commands still work when pi can't list its own.
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            // Built-in commands come first: the adapter handles them before pi sees the prompt.
-            availableCommands: mergeCommands(builtinAvailableCommands(), commands)
-          }
-        })
+        await this.publishAvailableCommands(session.sessionId, piCommands, enableSkillCommands)
       })()
     }, 0)
 
     return response
+  }
+
+  /** Built-in commands come first: the adapter handles them before pi sees the prompt. */
+  private async publishAvailableCommands(
+    sessionId: string,
+    piCommands: PiCommand[] | null,
+    enableSkillCommands: boolean
+  ): Promise<void> {
+    await this.conn.sessionUpdate({
+      sessionId,
+      update: {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: mergeCommands(
+          builtinAvailableCommands(),
+          toAvailableCommands(piCommands ?? [], { enableSkillCommands })
+        )
+      }
+    })
   }
 
   async authenticate(_params: AuthenticateRequest) {
@@ -1109,26 +1122,7 @@ export class PiAcpAgent implements ACPAgent {
     setTimeout(() => {
       void (async () => {
         await session.publishContextUsage()
-
-        let commands: AvailableCommand[] = []
-        try {
-          const pi = await proc.getCommands()
-          commands = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: true
-          }).commands
-        } catch {
-          // Built-in commands still work when pi can't list its own.
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            // Built-in commands come first: the adapter handles them before pi sees the prompt.
-            availableCommands: mergeCommands(builtinAvailableCommands(), commands)
-          }
-        })
+        await this.publishAvailableCommands(session.sessionId, await listPiCommands(proc), enableSkillCommands)
       })()
     }, 0)
 
@@ -1540,19 +1534,12 @@ function buildUpdateNotice(installed: string): string | null {
   }
 }
 
-/** Like pi: `.agents/skills` in cwd and each parent, up to the git root (or the filesystem root outside a repo). */
-function projectAgentsSkillDirs(cwd: string): string[] {
-  const ancestors: string[] = []
-  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
-    ancestors.push(dir)
-    if (dirname(dir) === dir) break
-  }
-  const gitRoot = ancestors.findIndex(dir => existsSync(join(dir, '.git')))
-  const searched = gitRoot === -1 ? ancestors : ancestors.slice(0, gitRoot + 1)
-  return searched.map(dir => join(dir, '.agents', 'skills'))
-}
-
-function buildStartupInfo(opts: { cwd: string; piVersion: string | null; updateNotice: string | null }): string {
+function buildStartupInfo(opts: {
+  cwd: string
+  piCommands: PiCommand[] | null
+  piVersion: string | null
+  updateNotice: string | null
+}): string {
   const md: string[] = []
 
   if (opts.piVersion) {
@@ -1576,86 +1563,17 @@ function buildStartupInfo(opts: { cwd: string; piVersion: string | null; updateN
   if (existsSync(contextPath)) contextItems.push(contextPath)
   addSection('Context', contextItems)
 
-  // Skills
-  const skillsItems: string[] = []
-
-  const pushSkillFromRoot = (root: string) => {
-    try {
-      // Direct .md files in root
-      for (const e of readdirSync(root)) {
-        const p = join(root, e)
-        try {
-          const st = statSync(p)
-          if (st.isFile() && e.toLowerCase().endsWith('.md')) {
-            skillsItems.push(p)
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      // Recursive SKILL.md under subdirectories
-      const stack: string[] = [root]
-      while (stack.length) {
-        const dir = stack.pop()!
-        let entries: string[] = []
-        try {
-          entries = readdirSync(dir)
-        } catch {
-          continue
-        }
-
-        for (const name of entries) {
-          // Skip obvious noise
-          if (name === 'node_modules' || name === '.git') continue
-          const p = join(dir, name)
-          let st
-          try {
-            st = statSync(p)
-          } catch {
-            continue
-          }
-          if (st.isDirectory()) {
-            stack.push(p)
-          } else if (st.isFile() && name === 'SKILL.md') {
-            skillsItems.push(p)
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  // Global skills
-  // Use getAgentDir() so this respects PI_CODING_AGENT_DIR overrides.
-  const globalSkillsDir = join(getAgentDir(), 'skills')
-  pushSkillFromRoot(globalSkillsDir)
-
-  // Also support ~/.agents/skills (pi skill discovery)
-  const legacyAgentsSkillsDir = join(process.env.HOME ?? '', '.agents', 'skills')
-  pushSkillFromRoot(legacyAgentsSkillsDir)
-
-  // Project skills (.pi/skills)
-  const projectSkillsDir = join(opts.cwd, '.pi', 'skills')
-  pushSkillFromRoot(projectSkillsDir)
-
-  for (const dir of projectAgentsSkillDirs(opts.cwd)) {
-    if (dir !== legacyAgentsSkillsDir) pushSkillFromRoot(dir)
-  }
-
-  addSection('Skills', skillsItems)
-
-  // Prompts
-  const promptsItems: string[] = []
-  const promptsDir = join(getAgentDir(), 'prompts')
-  try {
-    const prompts = readdirSync(promptsDir).filter(f => f.endsWith('.md'))
-    for (const f of prompts) promptsItems.push(`/${basename(f, '.md')}`)
-  } catch {
-    // ignore
-  }
-  addSection('Prompts', promptsItems)
+  // pi reports the skills and prompt templates it actually loaded, so trust, settings and packages
+  // are already applied.
+  const piCommands = opts.piCommands ?? []
+  addSection(
+    'Skills',
+    piCommands.filter(c => c.source === 'skill').map(c => c.path ?? c.name)
+  )
+  addSection(
+    'Prompts',
+    piCommands.filter(c => c.source === 'prompt').map(c => `/${c.name}`)
+  )
 
   // Extensions
   const extItems: string[] = []
