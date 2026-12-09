@@ -299,3 +299,18 @@ test('a session whose pi exited before saving anything keeps its exit error', { 
   await assert.rejects(agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'resume' }] }), /pi process exited/)
   assert.equal(procs.length, 1)
 })
+
+test('deleting a running session ends its turn and stops only its own process', { timeout: 3000 }, async t => {
+  const { root, agent, procs } = setupAgent(t)
+  const first = await agent.newSession({ cwd: root, mcpServers: [] })
+  await agent.newSession({ cwd: root, mcpServers: [] })
+  const running = agent.prompt({ sessionId: first.sessionId, prompt: [{ type: 'text', text: 'one' }] })
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  await agent.deleteSession({ sessionId: first.sessionId })
+  assert.equal((await running).stopReason, 'cancelled')
+  assert.deepEqual(
+    procs.map(p => p.disposed),
+    [true, false]
+  )
+})
