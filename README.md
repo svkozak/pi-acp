@@ -155,7 +155,7 @@ You can add the environment variable in the Zed settings with:
 
 - Prompt templates (`~/.pi/agent/prompts`, `<project>/.pi/prompts`, packages)
 - Skill commands as `/skill:skill-name` (hidden from the list when `enableSkillCommands` is `false` in pi settings)
-- Extension commands. Messages an extension sends with `display: true` appear in the chat. Text-input dialogs (`ctx.ui.input`, `ctx.ui.editor`) are not supported yet and are cancelled.
+- Extension commands (see [Extensions](#extensions) for what they can show in the ACP client)
 
 The startup info likewise lists the skills and prompt templates pi actually loaded, so project trust and pi settings apply. `PI_CODING_AGENT_DIR` selects the user extensions listed there.
 
@@ -176,6 +176,19 @@ Other built-in commands:
 - `/model` - not implemented (use the model selector UI in Zed)
 - `/thinking` - maps to 'mode' selector in Zed
 - `/clear` - not implemented (use ACP client 'new' command)
+
+### Extensions
+
+`pi-acp` runs pi in RPC mode, so pi loads the same extensions as in the terminal (from pi settings, `.pi/extensions` and packages) and runs their hooks, tools and commands itself. What the ACP client can show is limited to what pi's RPC mode passes on:
+
+- **Commands** appear in the slash command menu with an optional arguments field.
+- **Tools** an extension registers show as tool calls, like pi's own tools.
+- **Messages** an extension sends with `display: true` appear in the chat, including ones sent at session start. `ctx.ui.notify` messages and extension errors appear in the chat too.
+- **Dialogs**: `ctx.ui.select` and `ctx.ui.confirm` open a permission-style prompt. `ctx.ui.input` and `ctx.ui.editor` are not supported yet and are cancelled with a message in the chat.
+- **Custom UI** (`ctx.ui.custom`, e.g. an interactive picker) is terminal-only: pi's RPC mode returns nothing, so the extension sees it as cancelled. Pass arguments instead when the command accepts them, e.g. `/review uncommitted` rather than `/review`.
+- **Status line, widgets, header, footer, terminal title and editor text** are ignored.
+- **Runs an extension starts itself** (e.g. `pi.sendUserMessage`) stream into the chat, and prompts you send meanwhile wait for them.
+- **Session switches**: after a command that starts, forks or switches sessions (`ctx.newSession`, `ctx.fork`, `ctx.switchSession`), the open thread keeps talking to the session pi moved to. Reloading the thread shows the original conversation again; the new one appears in the session history. Likewise, after `ctx.navigateTree` (moving to another branch of the conversation), the thread shows everything so far, but a reload shows only the current branch.
 
 ## Authentication (ACP Registry support)
 
