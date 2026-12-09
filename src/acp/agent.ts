@@ -915,7 +915,9 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    return { stopReason: await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined) }
+    // pi's terminal trims input before looking for a command; its RPC prompt does not.
+    const piMessage = message.trimStart().startsWith('/') ? message.trimStart() : message
+    return { stopReason: await session.prompt(piMessage, images, promptToSessionTitle(params.prompt) ?? undefined) }
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
