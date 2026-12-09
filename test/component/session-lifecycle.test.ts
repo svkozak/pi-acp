@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,6 +17,14 @@ class LifecycleProcess extends FakePiRpcProcess {
     readonly sessionFile: string
   ) {
     super()
+  }
+  private exitHandlers: Array<(error: Error) => void> = []
+  onExit(handler: (error: Error) => void) {
+    this.exitHandlers.push(handler)
+    return () => {}
+  }
+  exit() {
+    for (const handler of this.exitHandlers) handler(new Error('pi process exited (code=1, signal=null)'))
   }
   dispose() {
     this.disposed = true
@@ -233,4 +241,61 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   assert.fail('all Pi subprocesses must terminate on disconnect')
+})
+
+function setupAgent(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-lifecycle-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const oldDir = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = root
+  t.after(() => {
+    if (oldDir === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = oldDir
+  })
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+  t.after(() => agent.dispose())
+  const procs: LifecycleProcess[] = []
+  t.mock.method(PiRpcProcess, 'spawn', async (params: { sessionPath?: string }) => {
+    let file = params.sessionPath
+    let id: string
+    if (file) {
+      id = JSON.parse(readFileSync(file, 'utf8').split('\n')[0]).id
+    } else {
+      id = `session-${procs.length}`
+      file = join(root, `${id}.jsonl`)
+      writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: root }) + '\n')
+    }
+    const proc = new LifecycleProcess(id, file)
+    procs.push(proc)
+    return proc
+  })
+  return { root, agent, procs }
+}
+
+test('the next prompt restarts pi for a session whose process exited', { timeout: 3000 }, async t => {
+  const { root, agent, procs } = setupAgent(t)
+  const { sessionId } = await agent.newSession({ cwd: root, mcpServers: [] })
+  procs[0].exit()
+
+  const turn = agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'resume' }] })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(procs.length, 2)
+  assert.equal(procs[1].sessionFile, procs[0].sessionFile)
+  assert.deepEqual(
+    procs[1].prompts.map(p => p.message),
+    ['resume']
+  )
+  procs[1].emit({ type: 'agent_settled' })
+  assert.equal((await turn).stopReason, 'end_turn')
+})
+
+test('a session whose pi exited before saving anything keeps its exit error', { timeout: 3000 }, async t => {
+  const { root, agent, procs } = setupAgent(t)
+  const { sessionId } = await agent.newSession({ cwd: root, mcpServers: [] })
+  // pi writes the session file with its first reply.
+  rmSync(procs[0].sessionFile)
+  procs[0].exit()
+
+  await assert.rejects(agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'resume' }] }), /pi process exited/)
+  assert.equal(procs.length, 1)
 })
