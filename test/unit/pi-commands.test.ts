@@ -26,14 +26,15 @@ test('parsePiCommands: keeps file paths, drops built-in sources and malformed en
   assert.deepEqual(parsePiCommands({ commands: 'nope' }), [])
 })
 
-test('toAvailableCommands: lists extension commands and hides skills when skill commands are off', () => {
+test('toAvailableCommands: lists every pi command as taking optional arguments and hides skills when skill commands are off', () => {
   const commands = parsePiCommands(data)
+  const input = { hint: 'optional arguments' }
   assert.deepEqual(toAvailableCommands(commands, { enableSkillCommands: true }), [
-    { name: 'x', description: 'X' },
-    { name: 'mcp', description: 'MCP' },
-    { name: 'skill:foo', description: 'Foo' },
-    { name: 'y', description: '(prompt)' },
-    { name: 'skill:sdk', description: '(skill)' }
+    { name: 'x', description: 'X', input },
+    { name: 'mcp', description: 'MCP', input },
+    { name: 'skill:foo', description: 'Foo', input },
+    { name: 'y', description: '(prompt)', input },
+    { name: 'skill:sdk', description: '(skill)', input }
   ])
   assert.deepEqual(
     toAvailableCommands(commands, { enableSkillCommands: false }).map(c => c.name),

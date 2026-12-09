@@ -36,5 +36,11 @@ export function parsePiCommands(data: unknown): PiCommand[] {
 export function toAvailableCommands(commands: PiCommand[], opts: { enableSkillCommands: boolean }): AvailableCommand[] {
   return commands
     .filter(c => opts.enableSkillCommands || c.source !== 'skill')
-    .map(c => ({ name: c.name, description: c.description || `(${c.source || 'command'})` }))
+    .map(c => ({
+      name: c.name,
+      description: c.description || `(${c.source || 'command'})`,
+      // pi doesn't report which commands take arguments. Without an input, Zed sends the command
+      // as soon as it is picked, leaving no chance to type any.
+      input: { hint: 'optional arguments' }
+    }))
 }
