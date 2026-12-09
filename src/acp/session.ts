@@ -537,9 +537,11 @@ export class PiAcpSession {
     return turnPromise
   }
 
-  // A turn being cancelled takes no more steering messages: pi would deliver them with the next prompt.
+  // pi delivers steering messages sent while it is idle, or while a run is being cancelled, with the
+  // next prompt, so only a run pi hasn't finished takes them.
   get isRunning(): boolean {
-    return this.pendingTurn !== null && !this.cancelRequested
+    if (this.cancelRequested) return false
+    return this.untrackedRun || (this.pendingTurn !== null && !this.pendingTurn.piSettled)
   }
 
   /** Inject a message into the running turn. Callers must check `isRunning` first. */
@@ -568,7 +570,7 @@ export class PiAcpSession {
 
     // pi keeps queued steering messages across an abort and delivers them with the next prompt.
     // Not awaited before abort, so a new prompt can't slip in between and be aborted.
-    const cleared = this.pendingTurn ? this.proc.clearQueue().catch(() => {}) : undefined
+    const cleared = this.pendingTurn || this.untrackedRun ? this.proc.clearQueue().catch(() => {}) : undefined
 
     // Abort the currently running turn (if any). If nothing is running, this is a no-op.
     await Promise.all([cleared, this.proc.abort()])
@@ -1369,7 +1371,11 @@ export class PiAcpSession {
 
       case 'agent_start': {
         if (this.pendingTurn && !this.pendingTurn.piSettled) this.pendingTurn.modelStarted = true
-        else this.untrackedRun = true
+        else {
+          this.untrackedRun = true
+          // A cancel before this run doesn't apply to it; a settling turn still needs its cancelled reason.
+          if (!this.pendingTurn) this.cancelRequested = false
+        }
         break
       }
 

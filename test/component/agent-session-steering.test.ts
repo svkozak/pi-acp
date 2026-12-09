@@ -84,6 +84,39 @@ test('PiAcpAgent: _session/steering starts a new turn when idle', async () => {
   assert.equal(proc.prompts[0]?.message, 'do this instead')
 })
 
+test('PiAcpAgent: _session/steering is not injected once pi has settled the turn', async () => {
+  const { agent, session, proc } = setup()
+  let releaseStats!: () => void
+  proc.getSessionStats = () => new Promise(resolve => (releaseStats = () => resolve({})))
+  const turn = session.prompt('first')
+  proc.emit({ type: 'agent_start' })
+  proc.emit({ type: 'agent_settled' })
+
+  const res = await agent.extMethod!(
+    '_session/steering',
+    steerParams({ _meta: { steering: { idleBehavior: 'promptRequired' } } })
+  )
+
+  assert.deepEqual(res, { outcome: 'promptRequired', reason: 'noRunningTurn' })
+  assert.equal(proc.steers.length, 0)
+  releaseStats()
+  await turn
+})
+
+test('PiAcpAgent: _session/steering injects into a run pi started on its own, even after a cancel', async () => {
+  const { agent, session, proc } = setup()
+  const turn = session.prompt('first')
+  await session.cancel()
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'cancelled')
+
+  proc.emit({ type: 'agent_start' })
+  const res = await agent.extMethod!('_session/steering', steerParams())
+
+  assert.deepEqual(res, { outcome: 'injected' })
+  assert.deepEqual(proc.steers, [{ message: 'do this instead', images: [] }])
+})
+
 test('PiAcpAgent: unknown extension methods are rejected', async () => {
   const { agent } = setup()
   await assert.rejects(() => agent.extMethod!('_nope', {}))
