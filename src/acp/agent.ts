@@ -69,6 +69,12 @@ type AdvertisedModel = {
 const MODEL_CONFIG_ID = 'model'
 const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
 
+// pi's terminal trims input before looking for a command; its RPC prompt and steer do not.
+function commandText(message: string): string {
+  const trimmed = message.trimStart()
+  return trimmed.startsWith('/') ? trimmed : message
+}
+
 function builtinAvailableCommands(): AvailableCommand[] {
   return [
     {
@@ -494,25 +500,37 @@ export class PiAcpAgent implements ACPAgent {
       throw RequestError.invalidParams('sessionId and prompt are required')
     }
 
+    const prompt = params.prompt as ContentBlock[]
     const session = await this.restoreSession(sessionId)
-    const { message, images } = promptToPiMessage(params.prompt as ContentBlock[])
 
     if (session.isRunning) {
+      const { message, images } = promptToPiMessage(prompt)
       try {
-        await session.steer(message, images)
+        await session.steer(commandText(message), images)
         return { outcome: 'injected' }
       } catch {
         return { outcome: 'failed' }
       }
     }
 
-    const idleBehavior = (params._meta as any)?.steering?.idleBehavior
-    if (idleBehavior === 'promptRequired') {
+    const meta = params._meta as { steering?: { idleBehavior?: unknown } } | undefined
+    if (meta?.steering?.idleBehavior === 'promptRequired') {
       return { outcome: 'promptRequired', reason: 'noRunningTurn' }
     }
+    if (session.isClosed) return { outcome: 'failed' }
 
-    // Idle: start an ordinary turn. Its updates stream as usual, but no prompt response is owed.
-    session.prompt(message, images, promptToSessionTitle(params.prompt as ContentBlock[]) ?? undefined).catch(() => {})
+    // Idle: run it as an ordinary prompt. No prompt response is owed, so errors are shown as text.
+    void this.runPrompt({ sessionId, prompt }).catch(error =>
+      this.conn
+        .sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `Error: ${toPromptError(error).message}` }
+          }
+        })
+        .catch(() => {})
+    )
     return { outcome: 'startedNewTurn', detached: true }
   }
 
@@ -962,9 +980,9 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    // pi's terminal trims input before looking for a command; its RPC prompt does not.
-    const piMessage = message.trimStart().startsWith('/') ? message.trimStart() : message
-    return { stopReason: await session.prompt(piMessage, images, promptToSessionTitle(params.prompt) ?? undefined) }
+    return {
+      stopReason: await session.prompt(commandText(message), images, promptToSessionTitle(params.prompt) ?? undefined)
+    }
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {

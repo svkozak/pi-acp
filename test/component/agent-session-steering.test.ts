@@ -4,6 +4,8 @@ import { PiAcpAgent } from '../../src/acp/agent.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
+const tick = () => new Promise(resolve => setTimeout(resolve, 0))
+
 function setup() {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess() as any
@@ -18,7 +20,7 @@ function setup() {
   proc.getState = async () => ({})
   const agent = new PiAcpAgent(asAgentConn(conn))
   ;(agent as any).sessions = { maybeGet: () => session, get: () => session }
-  return { agent, session, proc }
+  return { agent, session, proc, conn }
 }
 
 const steerParams = (extra: Record<string, unknown> = {}) => ({
@@ -115,6 +117,43 @@ test('PiAcpAgent: _session/steering injects into a run pi started on its own, ev
 
   assert.deepEqual(res, { outcome: 'injected' })
   assert.deepEqual(proc.steers, [{ message: 'do this instead', images: [] }])
+})
+
+test('PiAcpAgent: _session/steering sends a command typed after spaces as a command', async () => {
+  const { agent, session, proc } = setup()
+  const turn = session.prompt('first')
+  proc.emit({ type: 'agent_start' })
+
+  await agent.extMethod!('_session/steering', steerParams({ prompt: [{ type: 'text', text: '  /skill:fix it' }] }))
+
+  assert.equal(proc.steers[0]?.message, '/skill:fix it')
+  proc.emit({ type: 'agent_settled' })
+  await turn
+})
+
+test('PiAcpAgent: _session/steering runs built-in commands when idle', async () => {
+  const { agent, proc } = setup()
+  proc.getSessionStats = async () => ({ sessionId: 'pi-1' })
+
+  const res = await agent.extMethod!('_session/steering', steerParams({ prompt: [{ type: 'text', text: '/session' }] }))
+  await tick()
+
+  assert.deepEqual(res, { outcome: 'startedNewTurn', detached: true })
+  assert.equal(proc.prompts.length, 0)
+})
+
+test('PiAcpAgent: _session/steering shows an error from the turn it started', async () => {
+  const { agent, proc, conn } = setup()
+  proc.prompt = async () => {
+    throw new Error('model unavailable')
+  }
+
+  await agent.extMethod!('_session/steering', steerParams())
+  await tick()
+  await tick()
+
+  const texts = conn.updates.map(u => (u.update as { content?: { text?: string } }).content?.text)
+  assert.ok(texts.some(t => t?.includes('model unavailable')))
 })
 
 test('PiAcpAgent: unknown extension methods are rejected', async () => {
