@@ -50,7 +50,7 @@ import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname, basename, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
 import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
@@ -1535,6 +1535,18 @@ function buildUpdateNotice(installed: string): string | null {
   }
 }
 
+/** Like pi: `.agents/skills` in cwd and each parent, up to the git root (or the filesystem root outside a repo). */
+function projectAgentsSkillDirs(cwd: string): string[] {
+  const ancestors: string[] = []
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    ancestors.push(dir)
+    if (dirname(dir) === dir) break
+  }
+  const gitRoot = ancestors.findIndex(dir => existsSync(join(dir, '.git')))
+  const searched = gitRoot === -1 ? ancestors : ancestors.slice(0, gitRoot + 1)
+  return searched.map(dir => join(dir, '.agents', 'skills'))
+}
+
 function buildStartupInfo(opts: {
   cwd: string
   fileCommands: ReturnType<typeof loadSlashCommands>
@@ -1630,8 +1642,9 @@ function buildStartupInfo(opts: {
   const projectSkillsDir = join(opts.cwd, '.pi', 'skills')
   pushSkillFromRoot(projectSkillsDir)
 
-  const projectAgentsSkillsDir = join(opts.cwd, '.agents', 'skills')
-  if (projectAgentsSkillsDir !== legacyAgentsSkillsDir) pushSkillFromRoot(projectAgentsSkillsDir)
+  for (const dir of projectAgentsSkillDirs(opts.cwd)) {
+    if (dir !== legacyAgentsSkillsDir) pushSkillFromRoot(dir)
+  }
 
   addSection('Skills', skillsItems)
 

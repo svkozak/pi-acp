@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
 
@@ -31,6 +31,17 @@ const cases: Array<{
   {
     name: 'lists .pi/skills when project .agents/skills is absent',
     layout: projectDir => ({ cwd: projectDir, skills: [skillPath(projectDir, '.pi', 'existing-skill')] })
+  },
+  {
+    name: 'lists .agents/skills in parent directories up to the git root',
+    layout: projectDir => {
+      const cwd = join(projectDir, 'packages', 'app')
+      mkdirSync(join(projectDir, '.git'), { recursive: true })
+      const aboveRepo = skillPath(dirname(projectDir), '.agents', 'outside-repo')
+      mkdirSync(dirname(aboveRepo), { recursive: true })
+      writeFileSync(aboveRepo, '')
+      return { cwd, skills: [skillPath(cwd, '.agents', 'app-skill'), skillPath(projectDir, '.agents', 'repo-skill')] }
+    }
   },
   {
     name: 'lists ~/.agents/skills once when cwd is the home directory',
