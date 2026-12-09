@@ -29,7 +29,11 @@ import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } fr
 import { SessionStore } from './session-store.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
+import {
+  displayedCustomMessageText,
+  normalizePiAssistantText,
+  normalizePiMessageText
+} from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
@@ -420,7 +424,7 @@ export class PiAcpAgent implements ACPAgent {
           const pi = await session.proc.getCommands()
           commands = toAvailableCommandsFromPiGetCommands(pi, {
             enableSkillCommands,
-            includeExtensionCommands: false
+            includeExtensionCommands: true
           }).commands
         } catch {
           // Built-in commands still work when pi can't list its own.
@@ -430,7 +434,8 @@ export class PiAcpAgent implements ACPAgent {
           sessionId: session.sessionId,
           update: {
             sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(commands, builtinAvailableCommands())
+            // Built-in commands come first: the adapter handles them before pi sees the prompt.
+            availableCommands: mergeCommands(builtinAvailableCommands(), commands)
           }
         })
       })()
@@ -459,7 +464,7 @@ export class PiAcpAgent implements ACPAgent {
     const { message, images } = promptToPiMessage(params.prompt)
 
     // Built-in ACP slash command handling (headless-friendly subset).
-    // Anything else starting with / goes to pi, which expands templates and skills.
+    // Anything else starting with / goes to pi, which expands templates and skills and runs extension commands.
     if (images.length === 0 && message.trimStart().startsWith('/')) {
       const trimmed = message.trim()
       const space = trimmed.indexOf(' ')
@@ -996,6 +1001,14 @@ export class PiAcpAgent implements ACPAgent {
         }
       }
 
+      const customText = displayedCustomMessageText(m)
+      if (customText) {
+        await this.conn.sessionUpdate({
+          sessionId: session.sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }
+        })
+      }
+
       if (role === 'assistant') {
         for (const block of Array.isArray(m?.content) ? m.content : []) {
           if (block?.type === 'toolCall' && typeof block.id === 'string') {
@@ -1102,7 +1115,7 @@ export class PiAcpAgent implements ACPAgent {
           const pi = await proc.getCommands()
           commands = toAvailableCommandsFromPiGetCommands(pi, {
             enableSkillCommands,
-            includeExtensionCommands: false
+            includeExtensionCommands: true
           }).commands
         } catch {
           // Built-in commands still work when pi can't list its own.
@@ -1112,7 +1125,8 @@ export class PiAcpAgent implements ACPAgent {
           sessionId: session.sessionId,
           update: {
             sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(commands, builtinAvailableCommands())
+            // Built-in commands come first: the adapter handles them before pi sees the prompt.
+            availableCommands: mergeCommands(builtinAvailableCommands(), commands)
           }
         })
       })()

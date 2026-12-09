@@ -32,6 +32,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import { displayedCustomMessageText } from './translate/pi-messages.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -889,6 +890,8 @@ export class PiAcpSession {
         this.usageVersion++
         void this.refreshContextUsage()
         const message = ev.message
+        const customText = displayedCustomMessageText(message)
+        if (customText) this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } })
         if (
           !this.pendingTurn ||
           !message ||

@@ -17,6 +17,11 @@ function newSession() {
   return { conn, proc, session }
 }
 
+const messageText = (conn: FakeAgentSideConnection) =>
+  conn.updates
+    .map(u => u.update)
+    .flatMap(u => (u.sessionUpdate === 'agent_message_chunk' && u.content.type === 'text' ? [u.content.text] : []))
+
 test('PiAcpSession: sends slash commands to pi unexpanded, since pi expands them', async () => {
   const { proc, session } = newSession()
   const p = session.prompt('/review "src/a b.ts" now')
@@ -26,4 +31,26 @@ test('PiAcpSession: sends slash commands to pi unexpanded, since pi expands them
     proc.prompts.map(x => x.message),
     ['/review "src/a b.ts" now']
   )
+})
+
+test('PiAcpSession: shows custom messages an extension asks pi to display', async () => {
+  const { conn, proc } = newSession()
+  const custom = (content: unknown, display: boolean) => ({
+    type: 'message_end',
+    message: { role: 'custom', customType: 'ping', content, display, timestamp: 0 }
+  })
+  proc.emit(custom('pong', true))
+  proc.emit(
+    custom(
+      [
+        { type: 'text', text: 'pong ' },
+        { type: 'image', data: '', mimeType: 'image/png' },
+        { type: 'text', text: 'again' }
+      ],
+      true
+    )
+  )
+  proc.emit(custom('hidden', false))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(messageText(conn), ['\n\npong\n\n', '\n\npong again\n\n'])
 })

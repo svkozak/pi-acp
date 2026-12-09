@@ -31,7 +31,7 @@ Expect some minor breaking changes.
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
 - Slash commands
-  - Lists pi's prompt templates and skill commands, and passes them to pi, which expands them
+  - Lists pi's prompt templates, skill commands and extension commands, and passes them to pi, which expands or runs them
   - Adds a small set of built-in commands for headless/editor usage
 - Context window usage
   - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new` and `session/load`, and after a model switch
@@ -151,10 +151,11 @@ You can add the environment variable in the Zed settings with:
 
 #### 1) pi commands
 
-`pi-acp` lists the commands pi reports and sends them to pi unchanged; pi expands them exactly as it does in the terminal:
+`pi-acp` lists the commands pi reports and sends them to pi unchanged; pi expands or runs them exactly as it does in the terminal:
 
 - Prompt templates (`~/.pi/agent/prompts`, `<project>/.pi/prompts`, packages)
 - Skill commands as `/skill:skill-name` (hidden from the list when `enableSkillCommands` is `false` in pi settings)
+- Extension commands. Messages an extension sends with `display: true` appear in the chat.
 
 `PI_CODING_AGENT_DIR` also selects the user prompts and extensions listed in startup info.
 
@@ -175,8 +176,6 @@ Other built-in commands:
 - `/model` - not implemented (use the model selector UI in Zed)
 - `/thinking` - maps to 'mode' selector in Zed
 - `/clear` - not implemented (use ACP client 'new' command)
-
-**Note**: Slash commands provided by pi extensions are not currently supported.
 
 ## Authentication (ACP Registry support)
 
