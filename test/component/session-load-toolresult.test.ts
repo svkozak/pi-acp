@@ -134,3 +134,61 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
     PiRpcProcess.spawn = originalSpawn
   }
 })
+
+test('PiAcpAgent: loadSession replays custom messages an extension displayed, in order', async t => {
+  t.mock.method(PiRpcProcess, 'spawn', async () => ({
+    onEvent: () => () => {},
+    getMessages: async () => ({
+      messages: [
+        { role: 'user', content: '/ping abc' },
+        { role: 'custom', customType: 'ping', content: 'pong abc', display: true },
+        { role: 'custom', customType: 'state', content: 'hidden', display: false },
+        { role: 'assistant', content: [{ type: 'text', text: 'done' }] }
+      ]
+    }),
+    getAvailableThinkingLevels: async () => ['medium'],
+    getAvailableModels: async () => ({ models: [] }),
+    getState: async () => ({ thinkingLevel: 'medium' })
+  }))
+  const conn = new FakeAgentSideConnection()
+  const agent = new PiAcpAgent(asAgentConn(conn))
+  Object.defineProperty(agent, 'store', { value: new FakeStore() })
+
+  await agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] })
+
+  const chunks = conn.updates
+    .map(u => u.update)
+    .flatMap(u =>
+      (u.sessionUpdate === 'user_message_chunk' || u.sessionUpdate === 'agent_message_chunk') &&
+      u.content.type === 'text'
+        ? [`${u.sessionUpdate}:${u.content.text}`]
+        : []
+    )
+  assert.deepEqual(chunks, [
+    'user_message_chunk:/ping abc',
+    'agent_message_chunk:\n\npong abc\n\n',
+    'agent_message_chunk:done'
+  ])
+})
+
+test('PiAcpAgent: a failed history replay closes the session rather than leaving it silent', async t => {
+  t.mock.method(PiRpcProcess, 'spawn', async () => ({
+    onEvent: () => () => {},
+    dispose() {},
+    getMessages: async () => {
+      throw new Error('get_messages failed')
+    },
+    getAvailableThinkingLevels: async () => ['medium'],
+    getAvailableModels: async () => ({ models: [] }),
+    getState: async () => ({ thinkingLevel: 'medium' })
+  }))
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+  Object.defineProperty(agent, 'store', { value: new FakeStore() })
+
+  await assert.rejects(
+    agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] }),
+    /get_messages failed/
+  )
+  const sessions = Reflect.get(agent, 'sessions') as { maybeGet(id: string): unknown }
+  assert.equal(sessions.maybeGet('s1'), undefined)
+})

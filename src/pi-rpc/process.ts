@@ -133,6 +133,9 @@ export class PiRpcProcess {
   private readonly child: ChildProcessWithoutNullStreams
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
+  // Events pi sends before anyone listens, e.g. extension messages from session_start during the
+  // startup handshake. The first listener receives them, in order, before any later event.
+  private earlyEvents: PiRpcEvent[] | null = []
   private readonly preludeLines: string[] = []
   private readonly stderrTail: string[] = []
   private terminalError: Error | null = null
@@ -188,6 +191,10 @@ export class PiRpcProcess {
         return
       }
 
+      if (this.earlyEvents) {
+        this.earlyEvents.push(msg as PiRpcEvent)
+        return
+      }
       for (const h of this.eventHandlers) h(msg as PiRpcEvent)
     }
 
@@ -318,6 +325,14 @@ export class PiRpcProcess {
 
   onEvent(handler: (ev: PiRpcEvent) => void): () => void {
     this.eventHandlers.push(handler)
+    if (this.eventHandlers.length === 1 && this.earlyEvents) {
+      // Deliver after the caller finishes subscribing, but before any event read later.
+      queueMicrotask(() => {
+        const early = this.earlyEvents ?? []
+        this.earlyEvents = null
+        for (const ev of early) for (const h of this.eventHandlers) h(ev)
+      })
+    }
     return () => {
       this.eventHandlers = this.eventHandlers.filter(h => h !== handler)
     }
@@ -462,8 +477,8 @@ export class PiRpcProcess {
     return res.data
   }
 
-  async getCommands(): Promise<unknown> {
-    const res = await this.request({ type: 'get_commands' })
+  async getCommands(timeoutMs?: number): Promise<unknown> {
+    const res = await this.request({ type: 'get_commands' }, { timeoutMs })
     if (!res.success) throw new Error(`pi get_commands failed: ${res.error ?? JSON.stringify(res.data)}`)
     return res.data
   }

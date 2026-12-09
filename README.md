@@ -31,9 +31,8 @@ Expect some minor breaking changes.
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
 - Slash commands
-  - Loads file-based slash commands compatible with pi’s conventions
+  - Lists pi's prompt templates, skill commands and extension commands, and passes them to pi, which expands or runs them
   - Adds a small set of built-in commands for headless/editor usage
-  - Supports skill commands (if enabled in pi settings, they appear as `/skill:skill-name` in the ACP client)
 - Context window usage
   - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new` and `session/load`, and after a model switch
   - Requires a pi version whose `get_session_stats` response includes `contextUsage`; otherwise no usage is reported
@@ -52,7 +51,7 @@ npm install -g @earendil-works/pi-coding-agent
 ```
 
 - Node.js 22+
-- `pi` v0.81.0+ installed and available on your `PATH` (the adapter runs the `pi` executable)
+- `pi` v0.99.0+ installed and available on your `PATH` (the adapter runs the `pi` executable)
 - Configure `pi` separately for your model providers/API keys
 
 ## Install
@@ -150,14 +149,15 @@ You can add the environment variable in the Zed settings with:
 
 `pi-acp` supports slash commands:
 
-#### 1) File-based commands (aka prompts)
+#### 1) pi commands
 
-Loaded from:
+`pi-acp` lists the commands pi reports and sends them to pi unchanged; pi expands or runs them exactly as it does in the terminal:
 
-- User commands: `$PI_CODING_AGENT_DIR/prompts/**/*.md` (default: `~/.pi/agent/prompts/**/*.md`)
-- Project commands: `<cwd>/.pi/prompts/**/*.md`
+- Prompt templates (`~/.pi/agent/prompts`, `<project>/.pi/prompts`, packages)
+- Skill commands as `/skill:skill-name` (hidden from the list when `enableSkillCommands` is `false` in pi settings)
+- Extension commands (see [Extensions](#extensions) for what they can show in the ACP client)
 
-`PI_CODING_AGENT_DIR` also selects the user prompts and extensions listed in startup info.
+The startup info likewise lists the skills and prompt templates pi actually loaded, so project trust and pi settings apply. `PI_CODING_AGENT_DIR` selects the user extensions listed there.
 
 #### 2) Built-in commands
 
@@ -177,11 +177,18 @@ Other built-in commands:
 - `/thinking` - maps to 'mode' selector in Zed
 - `/clear` - not implemented (use ACP client 'new' command)
 
-#### 3) Skill commands
+### Extensions
 
-- Skill commands can be enabled in pi settings and will appear in the slash command list in ACP client as `/skill:skill-name`.
+`pi-acp` runs pi in RPC mode, so pi loads the same extensions as in the terminal (from pi settings, `.pi/extensions` and packages) and runs their hooks, tools and commands itself. What the ACP client can show is limited to what pi's RPC mode passes on:
 
-**Note**: Slash commands provided by pi extensions are not currently supported.
+- **Commands** appear in the slash command menu with an optional arguments field.
+- **Tools** an extension registers show as tool calls, like pi's own tools.
+- **Messages** an extension sends with `display: true` appear in the chat, including ones sent at session start. `ctx.ui.notify` messages and extension errors appear in the chat too.
+- **Dialogs**: `ctx.ui.select` and `ctx.ui.confirm` open a permission-style prompt. `ctx.ui.input` and `ctx.ui.editor` are not supported yet and are cancelled with a message in the chat.
+- **Custom UI** (`ctx.ui.custom`, e.g. an interactive picker) is terminal-only: pi's RPC mode returns nothing, so the extension sees it as cancelled. Pass arguments instead when the command accepts them, e.g. `/review uncommitted` rather than `/review`.
+- **Status line, widgets, header, footer, terminal title and editor text** are ignored.
+- **Runs an extension starts itself** (e.g. `pi.sendUserMessage`) stream into the chat, and prompts you send meanwhile wait for them.
+- **Session switches**: after a command that starts, forks or switches sessions (`ctx.newSession`, `ctx.fork`, `ctx.switchSession`), the open thread keeps talking to the session pi moved to. Reloading the thread shows the original conversation again; the new one appears in the session history. Likewise, after `ctx.navigateTree` (moving to another branch of the conversation), the thread shows everything so far, but a reload shows only the current branch.
 
 ## Authentication (ACP Registry support)
 

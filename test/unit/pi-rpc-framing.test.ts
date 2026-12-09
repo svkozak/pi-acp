@@ -56,3 +56,27 @@ test('PiRpcProcess framing: strips CRLF and dispatches an unterminated final lin
   await flush()
   assert.deepEqual(events, [{ type: 'first' }, { type: 'last' }])
 })
+
+test('PiRpcProcess: the first listener receives events pi sent before anyone listened, in order', async () => {
+  const stdout = new PassThrough()
+  const child = Object.assign(new EventEmitter(), {
+    stdout,
+    stderr: new PassThrough(),
+    stdin: new PassThrough(),
+    kill: () => true
+  })
+  const Constructor = PiRpcProcess as unknown as new (child: ChildProcessWithoutNullStreams) => PiRpcProcess
+  const proc = new Constructor(child as unknown as ChildProcessWithoutNullStreams)
+  stdout.write(JSON.stringify({ type: 'message_end', n: 1 }) + '\n')
+  stdout.write(JSON.stringify({ type: 'message_end', n: 2 }) + '\n')
+  await flush()
+
+  const events: PiRpcEvent[] = []
+  proc.onEvent(event => events.push(event))
+  stdout.write(JSON.stringify({ type: 'message_end', n: 3 }) + '\n')
+  await flush()
+  assert.deepEqual(
+    events.map(e => e.n),
+    [1, 2, 3]
+  )
+})

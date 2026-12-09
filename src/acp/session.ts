@@ -20,7 +20,6 @@ import {
 } from '../pi-rpc/process.js'
 import { toPromptError } from './prompt-error.js'
 import { SessionStore } from './session-store.js'
-import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
 import {
   bashCommand,
   bashExitCode,
@@ -33,12 +32,12 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
 
 type SessionCreateParams = {
   cwd: string
   mcpServers: McpServer[]
   conn: AgentSideConnection
-  fileCommands?: import('./slash-commands.js').FileSlashCommand[]
   piCommand?: string
 }
 
@@ -47,6 +46,8 @@ export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
 type PendingTurn = {
   modelStarted: boolean
   title?: string
+  // pi reported agent_settled; a later agent_start is a run pi started on its own.
+  piSettled?: boolean
   error?: Error
   completionReason: 'end_turn' | 'max_tokens'
   resolve: (reason: StopReason) => void
@@ -283,8 +284,8 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc,
       conn: params.conn,
-      fileCommands: params.fileCommands ?? [],
-      autoTitle: true
+      autoTitle: true,
+      announced: false
     })
 
     this.sessions.set(sessionId, session)
@@ -303,7 +304,10 @@ export class SessionManager {
    */
   getOrCreate(sessionId: string, params: SessionCreateParams & { proc: PiRpcProcess }): PiAcpSession {
     const existing = this.sessions.get(sessionId)
-    if (existing) return existing
+    if (existing) {
+      if (existing.proc !== params.proc) params.proc.dispose()
+      return existing
+    }
 
     const session = new PiAcpSession({
       sessionId,
@@ -311,8 +315,8 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc: params.proc,
       conn: params.conn,
-      fileCommands: params.fileCommands ?? [],
-      autoTitle: false
+      autoTitle: false,
+      announced: false
     })
 
     this.sessions.set(sessionId, session)
@@ -326,6 +330,14 @@ export class PiAcpSession {
   readonly mcpServers: McpServer[]
 
   private startupInfo: string | null = null
+  private announced: boolean
+  // `customMessage`: the pi message behind the update, which a session/load replay may already have shown.
+  private readonly heldUpdates: Array<{ update: SessionUpdate; customMessage?: unknown }> = []
+  private readonly announcedSignal: { promise: Promise<void>; resolve: () => void } = (() => {
+    let resolve = () => {}
+    const promise = new Promise<void>(r => (resolve = r))
+    return { promise, resolve }
+  })()
   private startupInfoSent = false
   private initialTitlePending: boolean
   private lastPublishedTitle: string | null | undefined
@@ -333,14 +345,19 @@ export class PiAcpSession {
 
   readonly proc: PiRpcProcess
   private readonly conn: AgentSideConnection
-  private readonly fileCommands: FileSlashCommand[]
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
   private cancelRequested = false
+  // Bumped by cancel(), so a prompt still waiting for the session to be announced is cancelled too.
+  private cancelCount = 0
 
   // Current in-flight turn (if any). Additional prompts are queued.
   private pendingTurn: PendingTurn | null = null
+  // pi is running work no prompt of ours started, e.g. an extension command's sendUserMessage
+  // that began after the command reported `handled`. Prompts wait for it to settle, since pi
+  // rejects a prompt sent while it runs.
+  private untrackedRun = false
   private disposed = false
   private terminalError: Error | null = null
 
@@ -407,16 +424,18 @@ export class PiAcpSession {
     mcpServers: McpServer[]
     proc: PiRpcProcess
     conn: AgentSideConnection
-    fileCommands?: FileSlashCommand[]
     autoTitle?: boolean
+    /** False until the client knows the session; see announce(). */
+    announced?: boolean
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
     this.mcpServers = opts.mcpServers
     this.proc = opts.proc
     this.conn = opts.conn
-    this.fileCommands = opts.fileCommands ?? []
     this.initialTitlePending = opts.autoTitle ?? false
+    this.announced = opts.announced ?? true
+    if (this.announced) this.announcedSignal.resolve()
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
@@ -433,6 +452,7 @@ export class PiAcpSession {
   }
 
   private settleTurns(error?: Error): void {
+    this.announcedSignal.resolve()
     this.releaseAnswer()
     const turns = [...(this.pendingTurn ? [this.pendingTurn] : []), ...this.turnQueue.splice(0)]
     this.pendingTurn = null
@@ -474,14 +494,20 @@ export class PiAcpSession {
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
     if (this.terminalError) throw this.terminalError
     if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
-    // pi RPC mode disables slash command expansion, so we do it here.
-    const expandedMessage = expandSlashCommand(message, this.fileCommands)
-
+    // A prompt that arrives while session/load replays history runs once the session is announced,
+    // so its output isn't held past the end of its turn.
+    if (!this.announced) {
+      const cancelCount = this.cancelCount
+      await this.announcedSignal.promise
+      if (this.terminalError) throw this.terminalError
+      if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
+      if (this.cancelCount !== cancelCount) return 'cancelled'
+    }
     const turnPromise = new Promise<StopReason>((resolve, reject) => {
-      const queued: QueuedTurn = { message: expandedMessage, images, title, resolve, reject }
+      const queued: QueuedTurn = { message, images, title, resolve, reject }
 
       // If a turn is already running, enqueue.
-      if (this.pendingTurn) {
+      if (this.pendingTurn || this.untrackedRun) {
         this.turnQueue.push(queued)
 
         // Best-effort: notify client that a prompt was queued.
@@ -514,6 +540,7 @@ export class PiAcpSession {
   async cancel(): Promise<void> {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
+    this.cancelCount++
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
@@ -525,7 +552,7 @@ export class PiAcpSession {
       })
       this.emit({
         sessionUpdate: 'session_info_update',
-        _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) } }
+        _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) || this.untrackedRun } }
       })
     }
 
@@ -579,8 +606,33 @@ export class PiAcpSession {
     }
   }
 
-  private emitImmediate(update: SessionUpdate): void {
+  /**
+   * Sends the startup info and any updates held since the session started. Clients ignore updates
+   * for a session they don't know yet, so pi's early output (e.g. an extension's session_start
+   * message) waits for the session/new or session/load response. Extension messages that the
+   * replayed history (session/load) already showed are not sent again.
+   */
+  announce(replayedHistory: unknown[] = []): void {
+    if (this.announced) return
+    // Batched text was streamed before the announcement, so it is held in order with the rest.
+    this.flushDeltaBuffer()
+    this.announced = true
+    this.sendStartupInfoIfPending()
+    const replayed = [...replayedHistory]
+    for (const { update, customMessage } of this.heldUpdates.splice(0)) {
+      const saved = customMessage ? replayed.findIndex(m => isSavedCustomMessage(m, customMessage)) : -1
+      if (saved === -1) this.emitImmediate(update)
+      else replayed.splice(saved, 1)
+    }
+    this.announcedSignal.resolve()
+  }
+
+  private emitImmediate(update: SessionUpdate, customMessage?: unknown): void {
     if (this.disposed) return
+    if (!this.announced) {
+      this.heldUpdates.push({ update, customMessage })
+      return
+    }
     // Serialize update delivery.
     this.emitQueueDepth += 1
     this.lastEmit = this.lastEmit
@@ -646,11 +698,11 @@ export class PiAcpSession {
     }
   }
 
-  private emit(update: SessionUpdate): void {
+  private emit(update: SessionUpdate, customMessage?: unknown): void {
     // Structured events are ordering boundaries. Flush all preceding model
     // text before queueing the event, then start a fresh delta batch afterward.
     this.flushDeltaBuffer()
-    this.emitImmediate(update)
+    this.emitImmediate(update, customMessage)
   }
 
   private async flushEmits(): Promise<void> {
@@ -743,8 +795,11 @@ export class PiAcpSession {
     const reason: StopReason = this.cancelRequested ? 'cancelled' : turn.completionReason
     turn.resolve(reason)
     this.pendingTurn = null
+    // A run pi started while this turn settled (e.g. from an agent_settled hook) goes first.
+    if (!this.untrackedRun) this.startNextQueuedTurn()
+  }
 
-    // Start next queued prompt, if any.
+  private startNextQueuedTurn(): void {
     const next = this.turnQueue.shift()
     if (next) {
       this.emit({
@@ -899,8 +954,13 @@ export class PiAcpSession {
         this.usageVersion++
         void this.refreshContextUsage()
         const message = ev.message
+        const customText = displayedCustomMessageText(message)
+        if (customText) {
+          this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }, message)
+        }
         if (
           !this.pendingTurn ||
+          this.pendingTurn.piSettled ||
           !message ||
           typeof message !== 'object' ||
           !('role' in message) ||
@@ -1194,6 +1254,24 @@ export class PiAcpSession {
         break
       }
 
+      case 'extension_error': {
+        const source = stringProp(ev, 'extensionPath') ?? 'unknown'
+        const error = stringProp(ev, 'error') ?? 'unknown error'
+        // pi puts `command:<name>` in extensionPath for a failed command and the SKILL.md path for a skill.
+        const text =
+          ev.event === 'command'
+            ? `/${source.replace(/^command:/, '')} failed: ${error}`
+            : ev.event === 'skill_expansion'
+              ? `Skill "${source}" could not be loaded: ${error}`
+              : `Extension "${source}" error: ${error}`
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `\n\n${text}\n\n` },
+          _meta: { piAcp: { notify: { level: 'error' } } }
+        })
+        break
+      }
+
       case 'extension_ui_request': {
         void this.handleExtensionUiRequest(ev).catch(() => {
           const id = stringProp(ev, 'id')
@@ -1276,7 +1354,8 @@ export class PiAcpSession {
       }
 
       case 'agent_start': {
-        if (this.pendingTurn) this.pendingTurn.modelStarted = true
+        if (this.pendingTurn && !this.pendingTurn.piSettled) this.pendingTurn.modelStarted = true
+        else this.untrackedRun = true
         break
       }
 
@@ -1294,7 +1373,13 @@ export class PiAcpSession {
 
       case 'agent_settled': {
         this.failUnfinishedToolCalls()
-        if (this.pendingTurn) this.settleTurnGuarded(this.pendingTurn)
+        if (this.untrackedRun) {
+          this.untrackedRun = false
+          if (!this.pendingTurn) this.startNextQueuedTurn()
+        } else if (this.pendingTurn) {
+          this.pendingTurn.piSettled = true
+          this.settleTurnGuarded(this.pendingTurn)
+        }
         break
       }
 
@@ -1341,6 +1426,12 @@ export class PiAcpSession {
     const method = stringProp(ev, 'method')
     if (!id) {
       return
+    }
+    // A dialog for a session the client doesn't know yet would be rejected. Other requests only emit
+    // updates, which are held until then in pi's order.
+    if ((method === 'select' || method === 'confirm') && !this.announced) {
+      await this.announcedSignal.promise
+      if (this.disposed || this.terminalError) return
     }
 
     if (method === 'select') {

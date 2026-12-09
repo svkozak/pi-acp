@@ -57,7 +57,8 @@ test('PiAcpAgent: quietStartup=true and update checks disabled suppress startup 
       },
       sendStartupInfoIfPending() {
         // may be called when an update notice is available
-      }
+      },
+      announce() {}
     }
 
     const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
@@ -69,7 +70,8 @@ test('PiAcpAgent: quietStartup=true and update checks disabled suppress startup 
 
     assert.equal(startupInfo, null)
     assert.equal(setStartupInfoCalled, false)
-    assert.equal(timeouts.length, 1)
+    // Announcing the session (held output) and advertising commands; no startup info.
+    assert.equal(timeouts.length, 2)
   } finally {
     ;(globalThis as any).setTimeout = realSetTimeout
     if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR

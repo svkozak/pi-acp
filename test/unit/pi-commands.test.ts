@@ -1,32 +1,43 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { toAvailableCommandsFromPiGetCommands } from '../../src/acp/pi-commands.js'
+import { parsePiCommands, toAvailableCommands } from '../../src/acp/pi-commands.js'
 
-test('toAvailableCommandsFromPiGetCommands: hides extension commands by default and filters skill commands', () => {
-  const data = {
-    commands: [
-      { name: 'x', description: 'X', source: 'extension' },
-      { name: 'skill:foo', description: 'Foo', source: 'skill', location: 'user' },
-      { name: 'y', source: 'prompt', location: 'project' }
-    ]
-  }
+const data = {
+  commands: [
+    { name: 'x', description: 'X', source: 'extension', sourceInfo: { path: '/ext/x.ts' } },
+    { name: 'mcp', description: 'MCP', source: 'extension', sourceInfo: { path: 'builtin:mcp' } },
+    { name: 'skill:foo', description: 'Foo', source: 'skill', sourceInfo: { path: '/skills/foo/SKILL.md' } },
+    { name: 'y', source: 'prompt', sourceInfo: { path: '/prompts/y.md' } },
+    { name: 'skill:sdk', source: 'skill', sourceInfo: { path: '<inline:sdk>' } },
+    { name: '  ', source: 'prompt' },
+    null
+  ]
+}
 
-  const all = toAvailableCommandsFromPiGetCommands(data, { enableSkillCommands: true }).commands
-  assert.deepEqual(all, [
-    { name: 'skill:foo', description: 'Foo' },
-    { name: 'y', description: '(prompt:project)' }
+test('parsePiCommands: keeps file paths, drops built-in sources and malformed entries', () => {
+  assert.deepEqual(parsePiCommands(data), [
+    { name: 'x', description: 'X', source: 'extension', path: '/ext/x.ts' },
+    { name: 'mcp', description: 'MCP', source: 'extension' },
+    { name: 'skill:foo', description: 'Foo', source: 'skill', path: '/skills/foo/SKILL.md' },
+    { name: 'y', description: '', source: 'prompt', path: '/prompts/y.md' },
+    { name: 'skill:sdk', description: '', source: 'skill' }
   ])
+  assert.deepEqual(parsePiCommands(null), [])
+  assert.deepEqual(parsePiCommands({ commands: 'nope' }), [])
+})
 
-  const includeExt = toAvailableCommandsFromPiGetCommands(data, {
-    enableSkillCommands: true,
-    includeExtensionCommands: true
-  }).commands
-  assert.deepEqual(includeExt, [
-    { name: 'x', description: 'X' },
-    { name: 'skill:foo', description: 'Foo' },
-    { name: 'y', description: '(prompt:project)' }
+test('toAvailableCommands: lists every pi command as taking optional arguments and hides skills when skill commands are off', () => {
+  const commands = parsePiCommands(data)
+  const input = { hint: 'optional arguments' }
+  assert.deepEqual(toAvailableCommands(commands, { enableSkillCommands: true }), [
+    { name: 'x', description: 'X', input },
+    { name: 'mcp', description: 'MCP', input },
+    { name: 'skill:foo', description: 'Foo', input },
+    { name: 'y', description: '(prompt)', input },
+    { name: 'skill:sdk', description: '(skill)', input }
   ])
-
-  const noSkills = toAvailableCommandsFromPiGetCommands(data, { enableSkillCommands: false }).commands
-  assert.deepEqual(noSkills, [{ name: 'y', description: '(prompt:project)' }])
+  assert.deepEqual(
+    toAvailableCommands(commands, { enableSkillCommands: false }).map(c => c.name),
+    ['x', 'mcp', 'y']
+  )
 })
