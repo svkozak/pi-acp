@@ -1187,6 +1187,18 @@ export class PiAcpSession {
         break
       }
 
+      case 'extension_error': {
+        // pi's terminal shows these too, e.g. when an extension command's handler throws.
+        const path = stringProp(ev, 'extensionPath') ?? 'unknown'
+        const error = stringProp(ev, 'error') ?? 'unknown error'
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `\n\nExtension "${path}" error: ${error}\n\n` },
+          _meta: { piAcp: { notify: { level: 'error' } } }
+        })
+        break
+      }
+
       case 'extension_ui_request': {
         void this.handleExtensionUiRequest(ev).catch(() => {
           const id = stringProp(ev, 'id')

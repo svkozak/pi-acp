@@ -54,3 +54,15 @@ test('PiAcpSession: shows custom messages an extension asks pi to display', asyn
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(messageText(conn), ['\n\npong\n\n', '\n\npong again\n\n'])
 })
+
+test('PiAcpSession: shows extension errors, such as a failing extension command', async () => {
+  const { conn, proc } = newSession()
+  proc.emit({ type: 'extension_error', extensionPath: '/ext/deploy.ts', event: 'command', error: 'missing config' })
+  await new Promise(resolve => setImmediate(resolve))
+  const update = conn.updates.map(u => u.update).find(u => u.sessionUpdate === 'agent_message_chunk')
+  assert.deepEqual(update, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '\n\nExtension "/ext/deploy.ts" error: missing config\n\n' },
+    _meta: { piAcp: { notify: { level: 'error' } } }
+  })
+})
