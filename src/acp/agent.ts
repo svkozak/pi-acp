@@ -110,10 +110,13 @@ function builtinAvailableCommands(): AvailableCommand[] {
   ]
 }
 
+/** session/new waits for the command list, so a stalled reply must not hang it. */
+const PI_COMMANDS_TIMEOUT_MS = 5_000
+
 /** Lists pi's extension commands, prompt templates and skills; null if pi can't. */
 async function listPiCommands(proc: PiRpcProcess): Promise<PiCommand[] | null> {
   try {
-    return parsePiCommands(await proc.getCommands())
+    return parsePiCommands(await proc.getCommands(PI_COMMANDS_TIMEOUT_MS))
   } catch {
     return null
   }

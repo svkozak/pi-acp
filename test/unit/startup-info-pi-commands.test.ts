@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
-async function startupInfo(t: TestContext, getCommands: () => Promise<unknown>) {
+async function startupInfo(t: TestContext, getCommands: (timeoutMs?: number) => Promise<unknown>) {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-startup-commands-'))
   const previousEnv = { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, PATH: process.env.PATH }
   t.after(() => {
@@ -67,4 +67,13 @@ test('PiAcpAgent: startup info leaves out skills and prompts when pi cannot list
   })
   assert.equal(section(info, 'Skills'), undefined)
   assert.equal(section(info, 'Prompts'), undefined)
+})
+
+test('PiAcpAgent: session/new bounds its wait for the command list', async t => {
+  let timeoutMs: number | undefined
+  await startupInfo(t, async ms => {
+    timeoutMs = ms
+    return { commands: [] }
+  })
+  assert.ok(typeof timeoutMs === 'number' && timeoutMs > 0)
 })
