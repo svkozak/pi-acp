@@ -170,3 +170,25 @@ test('PiAcpAgent: loadSession replays custom messages an extension displayed, in
     'agent_message_chunk:done'
   ])
 })
+
+test('PiAcpAgent: a failed history replay closes the session rather than leaving it silent', async t => {
+  t.mock.method(PiRpcProcess, 'spawn', async () => ({
+    onEvent: () => () => {},
+    dispose() {},
+    getMessages: async () => {
+      throw new Error('get_messages failed')
+    },
+    getAvailableThinkingLevels: async () => ['medium'],
+    getAvailableModels: async () => ({ models: [] }),
+    getState: async () => ({ thinkingLevel: 'medium' })
+  }))
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+  Object.defineProperty(agent, 'store', { value: new FakeStore() })
+
+  await assert.rejects(
+    agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] }),
+    /get_messages failed/
+  )
+  const sessions = Reflect.get(agent, 'sessions') as { maybeGet(id: string): unknown }
+  assert.equal(sessions.maybeGet('s1'), undefined)
+})

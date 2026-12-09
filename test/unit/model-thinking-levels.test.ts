@@ -40,6 +40,7 @@ function fixture() {
     proc,
     setStartupInfo() {},
     sendStartupInfoIfPending() {},
+    announce() {},
     async publishContextUsage() {}
   }
   const agent = new PiAcpAgent(asAgentConn(conn))

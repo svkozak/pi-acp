@@ -32,7 +32,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
-import { displayedCustomMessageText } from './translate/pi-messages.js'
+import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -284,7 +284,8 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc,
       conn: params.conn,
-      autoTitle: true
+      autoTitle: true,
+      announced: false
     })
 
     this.sessions.set(sessionId, session)
@@ -303,7 +304,10 @@ export class SessionManager {
    */
   getOrCreate(sessionId: string, params: SessionCreateParams & { proc: PiRpcProcess }): PiAcpSession {
     const existing = this.sessions.get(sessionId)
-    if (existing) return existing
+    if (existing) {
+      if (existing.proc !== params.proc) params.proc.dispose()
+      return existing
+    }
 
     const session = new PiAcpSession({
       sessionId,
@@ -311,7 +315,8 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc: params.proc,
       conn: params.conn,
-      autoTitle: false
+      autoTitle: false,
+      announced: false
     })
 
     this.sessions.set(sessionId, session)
@@ -325,6 +330,14 @@ export class PiAcpSession {
   readonly mcpServers: McpServer[]
 
   private startupInfo: string | null = null
+  private announced: boolean
+  // `customMessage`: the pi message behind the update, which a session/load replay may already have shown.
+  private readonly heldUpdates: Array<{ update: SessionUpdate; customMessage?: unknown }> = []
+  private readonly announcedSignal: { promise: Promise<void>; resolve: () => void } = (() => {
+    let resolve = () => {}
+    const promise = new Promise<void>(r => (resolve = r))
+    return { promise, resolve }
+  })()
   private startupInfoSent = false
   private initialTitlePending: boolean
   private lastPublishedTitle: string | null | undefined
@@ -336,6 +349,8 @@ export class PiAcpSession {
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
   private cancelRequested = false
+  // Bumped by cancel(), so a prompt still waiting for the session to be announced is cancelled too.
+  private cancelCount = 0
 
   // Current in-flight turn (if any). Additional prompts are queued.
   private pendingTurn: PendingTurn | null = null
@@ -410,6 +425,8 @@ export class PiAcpSession {
     proc: PiRpcProcess
     conn: AgentSideConnection
     autoTitle?: boolean
+    /** False until the client knows the session; see announce(). */
+    announced?: boolean
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -417,6 +434,8 @@ export class PiAcpSession {
     this.proc = opts.proc
     this.conn = opts.conn
     this.initialTitlePending = opts.autoTitle ?? false
+    this.announced = opts.announced ?? true
+    if (this.announced) this.announcedSignal.resolve()
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
@@ -433,6 +452,7 @@ export class PiAcpSession {
   }
 
   private settleTurns(error?: Error): void {
+    this.announcedSignal.resolve()
     this.releaseAnswer()
     const turns = [...(this.pendingTurn ? [this.pendingTurn] : []), ...this.turnQueue.splice(0)]
     this.pendingTurn = null
@@ -474,6 +494,15 @@ export class PiAcpSession {
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
     if (this.terminalError) throw this.terminalError
     if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
+    // A prompt that arrives while session/load replays history runs once the session is announced,
+    // so its output isn't held past the end of its turn.
+    if (!this.announced) {
+      const cancelCount = this.cancelCount
+      await this.announcedSignal.promise
+      if (this.terminalError) throw this.terminalError
+      if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
+      if (this.cancelCount !== cancelCount) return 'cancelled'
+    }
     const turnPromise = new Promise<StopReason>((resolve, reject) => {
       const queued: QueuedTurn = { message, images, title, resolve, reject }
 
@@ -511,6 +540,7 @@ export class PiAcpSession {
   async cancel(): Promise<void> {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
+    this.cancelCount++
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
@@ -576,8 +606,33 @@ export class PiAcpSession {
     }
   }
 
-  private emitImmediate(update: SessionUpdate): void {
+  /**
+   * Sends the startup info and any updates held since the session started. Clients ignore updates
+   * for a session they don't know yet, so pi's early output (e.g. an extension's session_start
+   * message) waits for the session/new or session/load response. Extension messages that the
+   * replayed history (session/load) already showed are not sent again.
+   */
+  announce(replayedHistory: unknown[] = []): void {
+    if (this.announced) return
+    // Batched text was streamed before the announcement, so it is held in order with the rest.
+    this.flushDeltaBuffer()
+    this.announced = true
+    this.sendStartupInfoIfPending()
+    const replayed = [...replayedHistory]
+    for (const { update, customMessage } of this.heldUpdates.splice(0)) {
+      const saved = customMessage ? replayed.findIndex(m => isSavedCustomMessage(m, customMessage)) : -1
+      if (saved === -1) this.emitImmediate(update)
+      else replayed.splice(saved, 1)
+    }
+    this.announcedSignal.resolve()
+  }
+
+  private emitImmediate(update: SessionUpdate, customMessage?: unknown): void {
     if (this.disposed) return
+    if (!this.announced) {
+      this.heldUpdates.push({ update, customMessage })
+      return
+    }
     // Serialize update delivery.
     this.emitQueueDepth += 1
     this.lastEmit = this.lastEmit
@@ -643,11 +698,11 @@ export class PiAcpSession {
     }
   }
 
-  private emit(update: SessionUpdate): void {
+  private emit(update: SessionUpdate, customMessage?: unknown): void {
     // Structured events are ordering boundaries. Flush all preceding model
     // text before queueing the event, then start a fresh delta batch afterward.
     this.flushDeltaBuffer()
-    this.emitImmediate(update)
+    this.emitImmediate(update, customMessage)
   }
 
   private async flushEmits(): Promise<void> {
@@ -900,7 +955,9 @@ export class PiAcpSession {
         void this.refreshContextUsage()
         const message = ev.message
         const customText = displayedCustomMessageText(message)
-        if (customText) this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } })
+        if (customText) {
+          this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }, message)
+        }
         if (
           !this.pendingTurn ||
           this.pendingTurn.piSettled ||
@@ -1369,6 +1426,12 @@ export class PiAcpSession {
     const method = stringProp(ev, 'method')
     if (!id) {
       return
+    }
+    // A dialog for a session the client doesn't know yet would be rejected. Other requests only emit
+    // updates, which are held until then in pi's order.
+    if ((method === 'select' || method === 'confirm') && !this.announced) {
+      await this.announcedSignal.promise
+      if (this.disposed || this.terminalError) return
     }
 
     if (method === 'select') {

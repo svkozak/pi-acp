@@ -203,9 +203,20 @@ export class PiAcpAgent implements ACPAgent {
     return stored !== null && existsSync(stored.sessionFile)
   }
 
+  /** Closes a session this request set up, unless another request has replaced it meanwhile. */
+  private closeIfCurrent(session: PiAcpSession): void {
+    if (this.sessions.maybeGet(session.sessionId) === session) this.sessions.close(session.sessionId)
+    else session.dispose()
+  }
+
   private async restoreSession(
     sessionId: string,
-    opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers'] }
+    opts?: {
+      cwd?: string
+      mcpServers?: LoadSessionRequest['mcpServers']
+      /** session/load announces the session itself, after replaying its history. */
+      announce?: boolean
+    }
   ): Promise<PiAcpSession> {
     const existing = this.sessions.maybeGet(sessionId)
     if (existing && !(existing.isClosed && this.canRestart(sessionId))) return existing
@@ -246,10 +257,10 @@ export class PiAcpAgent implements ACPAgent {
         conn: this.conn,
         proc
       })
+      if (opts?.announce !== false) session.announce()
 
       this.lastSessionCwd = cwd
       this.store.upsert({ sessionId, cwd, sessionFile: stored.sessionFile })
-
       const title = readPiSessionTitle(stored.sessionFile)
       if (title) await session.publishTitle(title, null)
 
@@ -423,9 +434,8 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    // Try to send it immediately after session/new returns; if the client ignores it,
-    // it will still be emitted as the first chunk of the first prompt.
-    if (preludeText) setTimeout(() => session.sendStartupInfoIfPending(), 0)
+    // Send the startup info and held output once session/new has returned.
+    setTimeout(() => session.announce(), 0)
 
     // Advertise slash commands (ACP: available_commands_update)
     // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
@@ -980,139 +990,149 @@ export class PiAcpAgent implements ACPAgent {
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
     const session = await this.restoreSession(params.sessionId, {
       cwd: params.cwd,
-      mcpServers: params.mcpServers
+      mcpServers: params.mcpServers,
+      announce: false
     })
     const proc = session.proc
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       configuration = await getSessionConfiguration(proc)
     } catch (err) {
-      this.sessions.close(session.sessionId)
+      this.closeIfCurrent(session)
       throw err
     }
     const { configOptions, models, modes } = configuration
 
-    // (Optional) ensure mapping stays fresh.
-    this.store.upsert({
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      sessionFile: stored.sessionFile
-    })
+    // Replay full conversation history. A session left unannounced would never show output, so a
+    // failure here closes it.
+    try {
+      this.store.upsert({
+        sessionId: params.sessionId,
+        cwd: params.cwd,
+        sessionFile: stored.sessionFile
+      })
 
-    // Replay full conversation history.
-    const data = (await proc.getMessages()) as any
-    const messages = Array.isArray(data?.messages) ? data.messages : []
-    // A toolResult message carries only the output; the call's arguments live on the assistant
-    // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
-    const toolInputs = new Map<string, unknown>()
+      const data = (await proc.getMessages()) as any
+      const messages = Array.isArray(data?.messages) ? data.messages : []
+      // A toolResult message carries only the output; the call's arguments live on the assistant
+      // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
+      const toolInputs = new Map<string, unknown>()
 
-    for (const m of messages) {
-      const role = String(m?.role ?? '')
+      for (const m of messages) {
+        const role = String(m?.role ?? '')
 
-      if (role === 'user') {
-        const text = normalizePiMessageText(m?.content)
-        if (text) {
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'user_message_chunk',
-              content: { type: 'text', text }
-            }
-          })
-        }
-      }
-
-      const customText = displayedCustomMessageText(m)
-      if (customText) {
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }
-        })
-      }
-
-      if (role === 'assistant') {
-        for (const block of Array.isArray(m?.content) ? m.content : []) {
-          if (block?.type === 'toolCall' && typeof block.id === 'string') {
-            toolInputs.set(block.id, block.arguments)
+        if (role === 'user') {
+          const text = normalizePiMessageText(m?.content)
+          if (text) {
+            await this.conn.sessionUpdate({
+              sessionId: session.sessionId,
+              update: {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text }
+              }
+            })
           }
         }
-        const text = normalizePiAssistantText(m?.content)
-        if (text) {
+
+        const customText = displayedCustomMessageText(m)
+        if (customText) {
           await this.conn.sessionUpdate({
             sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text }
-            }
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }
           })
         }
-      }
 
-      if (role === 'toolResult') {
-        const toolName = String((m as any)?.toolName ?? 'tool')
-        const toolCallId = String((m as any)?.toolCallId ?? crypto.randomUUID())
-        const toolInput = toolInputs.get(toolCallId)
-        const isError = Boolean((m as any)?.isError)
-        const isBash = isBashTool(toolName)
+        if (role === 'assistant') {
+          for (const block of Array.isArray(m?.content) ? m.content : []) {
+            if (block?.type === 'toolCall' && typeof block.id === 'string') {
+              toolInputs.set(block.id, block.arguments)
+            }
+          }
+          const text = normalizePiAssistantText(m?.content)
+          if (text) {
+            await this.conn.sessionUpdate({
+              sessionId: session.sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text }
+              }
+            })
+          }
+        }
 
-        if (isBash) {
-          const text = bashResultText(m)
+        if (role === 'toolResult') {
+          const toolName = String((m as any)?.toolName ?? 'tool')
+          const toolCallId = String((m as any)?.toolCallId ?? crypto.randomUUID())
+          const toolInput = toolInputs.get(toolCallId)
+          const isError = Boolean((m as any)?.isError)
+          const isBash = isBashTool(toolName)
+
+          if (isBash) {
+            const text = bashResultText(m)
+            await this.conn.sessionUpdate({
+              sessionId: session.sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId,
+                title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
+                kind: 'execute',
+                status: isError ? 'failed' : 'completed',
+                rawInput: toolInput ?? null,
+                content: bashTerminalContent(toolCallId),
+                _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
+              }
+            })
+
+            await this.conn.sessionUpdate({
+              sessionId: session.sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId,
+                status: isError ? 'failed' : 'completed',
+                _meta: {
+                  ...(text ? bashTerminalOutputMeta(toolCallId, text) : {}),
+                  ...bashTerminalExitMeta(toolCallId, bashExitCode(m, isError))
+                }
+              }
+            })
+            continue
+          }
+
+          // Create a synthetic ACP tool call to render historic tool usage.
           await this.conn.sessionUpdate({
             sessionId: session.sessionId,
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
-              kind: 'execute',
+              title: toolName,
+              kind: toToolKind(toolName),
               status: isError ? 'failed' : 'completed',
+              locations: toToolCallLocations(toolName, toolInput, params.cwd),
               rawInput: toolInput ?? null,
-              content: bashTerminalContent(toolCallId),
-              _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
+              rawOutput: m
             }
           })
 
+          const text = toolResultToText(m)
           await this.conn.sessionUpdate({
             sessionId: session.sessionId,
             update: {
               sessionUpdate: 'tool_call_update',
               toolCallId,
               status: isError ? 'failed' : 'completed',
-              _meta: {
-                ...(text ? bashTerminalOutputMeta(toolCallId, text) : {}),
-                ...bashTerminalExitMeta(toolCallId, bashExitCode(m, isError))
-              }
+              content: text ? [{ type: 'content', content: { type: 'text', text } }] : null,
+              rawOutput: m
             }
           })
-          continue
         }
-
-        // Create a synthetic ACP tool call to render historic tool usage.
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'tool_call',
-            toolCallId,
-            title: toolName,
-            kind: toToolKind(toolName),
-            status: isError ? 'failed' : 'completed',
-            locations: toToolCallLocations(toolName, toolInput, params.cwd),
-            rawInput: toolInput ?? null,
-            rawOutput: m
-          }
-        })
-
-        const text = toolResultToText(m)
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'tool_call_update',
-            toolCallId,
-            status: isError ? 'failed' : 'completed',
-            content: text ? [{ type: 'content', content: { type: 'text', text } }] : null,
-            rawOutput: m
-          }
-        })
       }
+
+      // pi's own output since the restore, e.g. an extension's session_start message, follows the
+      // history; messages the history already showed are not repeated.
+      session.announce(messages)
+    } catch (err) {
+      this.closeIfCurrent(session)
+      throw err
     }
 
     const response = {
