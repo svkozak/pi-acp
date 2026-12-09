@@ -181,12 +181,23 @@ export class PiAcpAgent implements ACPAgent {
     }
   }
 
+  /** pi writes a session's file with its first reply; until then a new pi process can't resume it. */
+  private canRestart(sessionId: string): boolean {
+    const stored = this.findStoredSession(sessionId)
+    return stored !== null && existsSync(stored.sessionFile)
+  }
+
   private async restoreSession(
     sessionId: string,
     opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers'] }
   ): Promise<PiAcpSession> {
     const existing = this.sessions.maybeGet(sessionId)
-    if (existing) return existing
+    if (existing && !(existing.isClosed && this.canRestart(sessionId))) return existing
+    if (existing) {
+      // pi exited (e.g. it crashed); a fresh process picks the session up from its file.
+      this.sessions.close(sessionId)
+      opts ??= { cwd: existing.cwd, mcpServers: existing.mcpServers }
+    }
 
     const inFlight = this.restoringSessions.get(sessionId)
     if (inFlight) return inFlight
@@ -903,7 +914,7 @@ export class PiAcpAgent implements ACPAgent {
 
   async cancel(params: CancelNotification): Promise<void> {
     const session = this.sessions.maybeGet(params.sessionId)
-    if (!session) return
+    if (!session || session.isClosed) return
     await session.cancel()
   }
 
@@ -1133,6 +1144,8 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+    this.sessions.close(params.sessionId)
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
 

@@ -343,6 +343,11 @@ export class PiAcpSession {
   private pendingTurn: PendingTurn | null = null
   private disposed = false
   private terminalError: Error | null = null
+
+  /** The session was closed or its pi process exited; it takes no more prompts. */
+  get isClosed(): boolean {
+    return this.disposed || this.terminalError !== null
+  }
   private unsubscribeEvents: () => void = () => {}
   private unsubscribeExit: () => void = () => {}
   private readonly turnQueue: QueuedTurn[] = []
