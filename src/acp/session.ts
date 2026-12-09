@@ -358,6 +358,7 @@ export class PiAcpSession {
   // that began after the command reported `handled`. Prompts wait for it to settle, since pi
   // rejects a prompt sent while it runs.
   private untrackedRun = false
+  private readonly steersInFlight = new Set<Promise<void>>()
   private disposed = false
   private terminalError: Error | null = null
 
@@ -546,7 +547,13 @@ export class PiAcpSession {
 
   /** Inject a message into the running turn. Callers must check `isRunning` first. */
   async steer(message: string, images: unknown[] = []): Promise<void> {
-    await this.proc.steer(message, images)
+    const steer = this.proc.steer(message, images)
+    this.steersInFlight.add(steer)
+    try {
+      await steer
+    } finally {
+      this.steersInFlight.delete(steer)
+    }
   }
 
   async cancel(): Promise<void> {
@@ -569,8 +576,15 @@ export class PiAcpSession {
     }
 
     // pi keeps queued steering messages across an abort and delivers them with the next prompt.
-    // Not awaited before abort, so a new prompt can't slip in between and be aborted.
-    const cleared = this.pendingTurn || this.untrackedRun ? this.proc.clearQueue().catch(() => {}) : undefined
+    // Not awaited before abort, so a new prompt can't slip in between and be aborted. pi handles
+    // commands concurrently, so steers it hasn't queued yet must finish first or clear_queue misses them.
+    const steers = [...this.steersInFlight]
+    const clear = () => this.proc.clearQueue().catch(() => {})
+    const cleared = steers.length
+      ? Promise.allSettled(steers).then(clear)
+      : this.pendingTurn || this.untrackedRun
+        ? clear()
+        : undefined
 
     // Abort the currently running turn (if any). If nothing is running, this is a no-op.
     await Promise.all([cleared, this.proc.abort()])

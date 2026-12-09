@@ -141,6 +141,29 @@ test('PiAcpSession: cancel clears queued steering messages before aborting', asy
   assert.equal(await turn, 'cancelled')
 })
 
+test('PiAcpSession: cancel clears the queue after steers pi is still queueing', async () => {
+  const { session, proc } = setup()
+  const calls: string[] = []
+  let releaseSteer!: () => void
+  proc.steer = () => new Promise<void>(resolve => (releaseSteer = resolve)).then(() => void calls.push('steer'))
+  proc.clearQueue = async () => {
+    calls.push('clear_queue')
+  }
+
+  const turn = session.prompt('first')
+  const steering = session.steer('steered')
+  const cancelling = session.cancel()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(proc.abortCount, 1)
+  assert.deepEqual(calls, [])
+
+  releaseSteer()
+  await Promise.all([steering, cancelling])
+  assert.deepEqual(calls, ['steer', 'clear_queue'])
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await turn, 'cancelled')
+})
+
 test('PiAcpAgent: _session/steering does not inject into a cancelled turn', async () => {
   const { agent, session, proc } = setup()
   const turn = session.prompt('first')
