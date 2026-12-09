@@ -19,7 +19,7 @@ test('PiAcpAgent: /steering is handled adapter-side', async () => {
   proc.getState = async () => ({ steeringMode: 'one-at-a-time' })
 
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions({ sessionId: 's1', proc, fileCommands: [] }) as any
+  ;(agent as any).sessions = new FakeSessions({ sessionId: 's1', proc }) as any
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -45,7 +45,6 @@ test('PiAcpAgent: /name sets session display name adapter-side', async () => {
   ;(agent as any).sessions = new FakeSessions({
     sessionId: 's1',
     proc,
-    fileCommands: [],
     async setSessionName(name: string) {
       await proc.setSessionName(name)
       await conn.sessionUpdate({

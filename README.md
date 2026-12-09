@@ -31,9 +31,8 @@ Expect some minor breaking changes.
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
 - Slash commands
-  - Loads file-based slash commands compatible with pi’s conventions
+  - Lists pi's prompt templates and skill commands, and passes them to pi, which expands them
   - Adds a small set of built-in commands for headless/editor usage
-  - Supports skill commands (if enabled in pi settings, they appear as `/skill:skill-name` in the ACP client)
 - Context window usage
   - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new` and `session/load`, and after a model switch
   - Requires a pi version whose `get_session_stats` response includes `contextUsage`; otherwise no usage is reported
@@ -150,12 +149,12 @@ You can add the environment variable in the Zed settings with:
 
 `pi-acp` supports slash commands:
 
-#### 1) File-based commands (aka prompts)
+#### 1) pi commands
 
-Loaded from:
+`pi-acp` lists the commands pi reports and sends them to pi unchanged; pi expands them exactly as it does in the terminal:
 
-- User commands: `$PI_CODING_AGENT_DIR/prompts/**/*.md` (default: `~/.pi/agent/prompts/**/*.md`)
-- Project commands: `<cwd>/.pi/prompts/**/*.md`
+- Prompt templates (`~/.pi/agent/prompts`, `<project>/.pi/prompts`, packages)
+- Skill commands as `/skill:skill-name` (hidden from the list when `enableSkillCommands` is `false` in pi settings)
 
 `PI_CODING_AGENT_DIR` also selects the user prompts and extensions listed in startup info.
 
@@ -176,10 +175,6 @@ Other built-in commands:
 - `/model` - not implemented (use the model selector UI in Zed)
 - `/thinking` - maps to 'mode' selector in Zed
 - `/clear` - not implemented (use ACP client 'new' command)
-
-#### 3) Skill commands
-
-- Skill commands can be enabled in pi settings and will appear in the slash command list in ACP client as `/skill:skill-name`.
 
 **Note**: Slash commands provided by pi extensions are not currently supported.
 

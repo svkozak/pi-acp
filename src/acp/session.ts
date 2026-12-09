@@ -20,7 +20,6 @@ import {
 } from '../pi-rpc/process.js'
 import { toPromptError } from './prompt-error.js'
 import { SessionStore } from './session-store.js'
-import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
 import {
   bashCommand,
   bashExitCode,
@@ -38,7 +37,6 @@ type SessionCreateParams = {
   cwd: string
   mcpServers: McpServer[]
   conn: AgentSideConnection
-  fileCommands?: import('./slash-commands.js').FileSlashCommand[]
   piCommand?: string
 }
 
@@ -283,7 +281,6 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc,
       conn: params.conn,
-      fileCommands: params.fileCommands ?? [],
       autoTitle: true
     })
 
@@ -311,7 +308,6 @@ export class SessionManager {
       mcpServers: params.mcpServers,
       proc: params.proc,
       conn: params.conn,
-      fileCommands: params.fileCommands ?? [],
       autoTitle: false
     })
 
@@ -333,7 +329,6 @@ export class PiAcpSession {
 
   readonly proc: PiRpcProcess
   private readonly conn: AgentSideConnection
-  private readonly fileCommands: FileSlashCommand[]
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -407,7 +402,6 @@ export class PiAcpSession {
     mcpServers: McpServer[]
     proc: PiRpcProcess
     conn: AgentSideConnection
-    fileCommands?: FileSlashCommand[]
     autoTitle?: boolean
   }) {
     this.sessionId = opts.sessionId
@@ -415,7 +409,6 @@ export class PiAcpSession {
     this.mcpServers = opts.mcpServers
     this.proc = opts.proc
     this.conn = opts.conn
-    this.fileCommands = opts.fileCommands ?? []
     this.initialTitlePending = opts.autoTitle ?? false
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
@@ -474,11 +467,8 @@ export class PiAcpSession {
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
     if (this.terminalError) throw this.terminalError
     if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
-    // pi RPC mode disables slash command expansion, so we do it here.
-    const expandedMessage = expandSlashCommand(message, this.fileCommands)
-
     const turnPromise = new Promise<StopReason>((resolve, reject) => {
-      const queued: QueuedTurn = { message: expandedMessage, images, title, resolve, reject }
+      const queued: QueuedTurn = { message, images, title, resolve, reject }
 
       // If a turn is already running, enqueue.
       if (this.pendingTurn) {

@@ -19,8 +19,7 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -47,8 +46,7 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -295,8 +293,7 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'ls' } })
@@ -354,8 +351,7 @@ function newSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAc
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 }
 
@@ -480,8 +476,7 @@ test('PiAcpSession: a declining select option is typed reject_once', async () =>
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -511,8 +506,7 @@ test('PiAcpSession: emits tool locations from pi path args', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'src/acp/session.ts' } })
@@ -549,8 +543,7 @@ for (const { name, toolName, offset, line } of [
       mcpServers: [],
       // SAFETY: The fake implements the process methods exercised by these tool events.
       proc: proc as any,
-      conn: asAgentConn(conn),
-      fileCommands: []
+      conn: asAgentConn(conn)
     })
 
     for (const type of ['toolcall_start', 'toolcall_delta', 'toolcall_end']) {
@@ -587,8 +580,7 @@ test('PiAcpSession: handles extension select via ACP permission request', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -629,8 +621,7 @@ test('PiAcpSession: handles extension confirm via ACP permission request', async
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -661,8 +652,7 @@ test('PiAcpSession: sends cancelled response when ACP confirm is cancelled', asy
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'extension_ui_request', id: 'ui-5', method: 'confirm', title: 'Continue?' })
@@ -681,8 +671,7 @@ test('PiAcpSession: cancels unsupported input and editor extension UI requests w
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'extension_ui_request', id: 'ui-3', method: 'input', title: 'Enter name' })
@@ -708,8 +697,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_retry_start with attempt/
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_retry_start', attempt: 2, maxAttempts: 5, delayMs: 2400 })
@@ -732,8 +720,7 @@ test('PiAcpSession: formats a positive sub-second auto_retry_start delay as wait
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1 })
@@ -756,8 +743,7 @@ test('PiAcpSession: falls back to a generic retry message when auto_retry_start 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_retry_start', attempt: 'oops', maxAttempts: null, delayMs: 'bad' } as any)
@@ -780,8 +766,7 @@ test('PiAcpSession: reports the reason for each retry, including retries with ma
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as unknown as PiRpcProcess,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -819,8 +804,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_retry_end', success: true })
@@ -843,8 +827,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_compaction_start', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_compaction_start' } as any)
@@ -867,8 +850,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_compaction_end', async ()
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'auto_compaction_end', result: { summary: 'Summarized context' }, aborted: false })
@@ -894,8 +876,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'before ' } })
@@ -926,8 +907,7 @@ test('PiAcpSession: waits for streamed tool paths to complete before emitting lo
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const emitToolCall = (type: 'toolcall_start' | 'toolcall_delta', path: string) => {
@@ -978,8 +958,7 @@ test('PiAcpSession: surfaces a streamed tool call from the slim toolcall_start o
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   for (const assistantMessageEvent of [
@@ -1025,8 +1004,7 @@ test('PiAcpSession: emits edit tool line when oldText matches uniquely', async (
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1057,8 +1035,7 @@ test('PiAcpSession: emits edit tool line from edits array when oldText matches u
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1089,8 +1066,7 @@ test('PiAcpSession: emits edit tool line from stringified edits array', async ()
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1121,8 +1097,7 @@ test('PiAcpSession: omits edit tool line when oldText matches multiple times', a
     cwd,
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1148,8 +1123,7 @@ test('PiAcpSession: prompt stays open through retry runs until agent_settled', a
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   let resolved = false
@@ -1184,8 +1158,7 @@ test('PiAcpSession: does not re-emit startup info on first prompt after it was a
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const notice = 'New version available: v0.74.0 (installed v0.73.1).'
@@ -1225,8 +1198,7 @@ test('PiAcpSession: cancel flips stopReason to cancelled', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1250,8 +1222,7 @@ test('PiAcpSession: queues concurrent prompt and starts it after agent_settled',
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const first = session.prompt('one')
@@ -1289,8 +1260,7 @@ test('PiAcpSession: cancel clears queued prompts', async () => {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const first = session.prompt('one')
@@ -1311,39 +1281,6 @@ test('PiAcpSession: cancel clears queued prompts', async () => {
   assert.equal(r2, 'cancelled')
 })
 
-test('PiAcpSession: expands /command before sending to pi', async () => {
-  const conn = new FakeAgentSideConnection()
-  const proc = new FakePiRpcProcess()
-
-  const session = new PiAcpSession({
-    sessionId: 's1',
-    cwd: process.cwd(),
-    mcpServers: [],
-    proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: [
-      {
-        name: 'hello',
-        description: 'test',
-        content: 'Say hello to $1',
-        source: '(project)'
-      }
-    ]
-  })
-
-  const p = session.prompt('/hello world')
-  assert.equal(proc.prompts.length, 1)
-  assert.equal(proc.prompts[0]!.message, 'Say hello to world')
-
-  proc.emit({ type: 'agent_start' })
-  proc.emit({ type: 'turn_end' })
-  proc.emit({ type: 'agent_end' })
-  proc.emit({ type: 'agent_settled' })
-
-  const reason = await p
-  assert.equal(reason, 'end_turn')
-})
-
 test('PiAcpSession: tags extension notify chunks with severity in _meta', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -1353,8 +1290,7 @@ test('PiAcpSession: tags extension notify chunks with severity in _meta', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1385,8 +1321,7 @@ test('PiAcpSession: defaults notify severity to info when notifyType is absent',
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   proc.emit({
@@ -1417,8 +1352,7 @@ test('PiAcpSession: emits usage_update from contextUsage before resolving prompt
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   // Block delivery of usage_update to prove the prompt only resolves once it landed.
@@ -1474,8 +1408,7 @@ test('PiAcpSession: skips usage_update when contextUsage tokens are null', async
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1511,8 +1444,7 @@ test('PiAcpSession: skips usage_update for invalid contextUsage values', async (
       cwd: process.cwd(),
       mcpServers: [],
       proc: proc as any,
-      conn: asAgentConn(conn),
-      fileCommands: []
+      conn: asAgentConn(conn)
     })
 
     const p = session.prompt('hello')
@@ -1537,8 +1469,7 @@ test('PiAcpSession: get_session_stats rejection does not break the prompt', asyn
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1564,8 +1495,7 @@ test('PiAcpSession: get_session_stats timeout does not block the prompt', async 
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')
@@ -1589,8 +1519,7 @@ test('PiAcpSession: cancelled turn still reports cancelled after usage publish',
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 
   const p = session.prompt('hello')

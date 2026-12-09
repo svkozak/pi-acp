@@ -4,9 +4,6 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import { PiAcpSession } from '../../src/acp/session.js'
-import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
-import { expandSlashCommand, loadSlashCommands, toAvailableCommands } from '../../src/acp/slash-commands.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
 function resourceFixture(t: TestContext) {
@@ -53,76 +50,8 @@ function resourceFixture(t: TestContext) {
   return { root, defaultAgent, customAgent, project, otherProject }
 }
 
-// Regressions for the prompt and startup resource paths reported in #167.
-test('default agent templates retain user-before-project precedence', t => {
-  const { project } = resourceFixture(t)
-  const commands = loadSlashCommands(project)
-  assert.deepEqual(
-    commands.filter(c => c.name === 'shared').map(c => c.source),
-    ['(user)', '(project)']
-  )
-  assert.equal(expandSlashCommand('/shared module-a', commands), 'Default review for module-a')
-  assert.equal(expandSlashCommand('/project-only', commands), 'Project-only prompt')
-  assert.equal(toAvailableCommands(commands).filter(c => c.name === 'shared').length, 1)
-})
-
-test('custom agent templates replace the default directory, including nested templates', t => {
-  const { customAgent, project } = resourceFixture(t)
-  process.env.PI_CODING_AGENT_DIR = customAgent
-  const commands = loadSlashCommands(project)
-  assert.equal(expandSlashCommand('/shared module-a', commands), 'Custom review for module-a')
-  assert.equal(expandSlashCommand('/custom-only', commands), 'Custom-only prompt')
-  assert.equal(expandSlashCommand('/nested-review module-a', commands), 'Nested review for module-a')
-  assert.equal(commands.find(c => c.name === 'nested-review')?.source, '(user:nested)')
-  assert.equal(expandSlashCommand('/default-only', commands), '/default-only')
-  assert.deepEqual(
-    commands.filter(c => c.name === 'shared').map(c => c.source),
-    ['(user)', '(project)']
-  )
-})
-
-test('an empty custom template directory keeps project templates without falling back to defaults', t => {
-  const { root, project } = resourceFixture(t)
-  process.env.PI_CODING_AGENT_DIR = join(root, 'empty-agent')
-  const commands = loadSlashCommands(project)
-  assert.equal(expandSlashCommand('/shared module-a', commands), 'Project review for module-a')
-  assert.equal(expandSlashCommand('/default-only', commands), '/default-only')
-})
-
-test('custom agent templates are shared while project templates stay scoped to the requested cwd', t => {
-  const { customAgent, project, otherProject } = resourceFixture(t)
-  process.env.PI_CODING_AGENT_DIR = customAgent
-  const first = loadSlashCommands(project)
-  const second = loadSlashCommands(otherProject)
-  assert.equal(expandSlashCommand('/project-only', first), 'Project-only prompt')
-  assert.equal(expandSlashCommand('/other-only', first), '/other-only')
-  assert.equal(expandSlashCommand('/project-only', second), '/project-only')
-  assert.equal(expandSlashCommand('/other-only', second), 'Other project prompt')
-  assert.equal(expandSlashCommand('/custom-only', second), 'Custom-only prompt')
-})
-
+// Regressions for the startup resource paths reported in #167.
 for (const custom of [false, true]) {
-  test(`session sends ${custom ? 'custom' : 'default'} template text to the Pi transport`, async t => {
-    const { customAgent, project } = resourceFixture(t)
-    if (custom) process.env.PI_CODING_AGENT_DIR = customAgent
-    const proc = new FakePiRpcProcess()
-    const session = new PiAcpSession({
-      sessionId: 'template-session',
-      cwd: project,
-      mcpServers: [],
-      proc: proc as unknown as PiRpcProcess,
-      conn: asAgentConn(new FakeAgentSideConnection()),
-      fileCommands: loadSlashCommands(project)
-    })
-    const pending = session.prompt('/shared module-a')
-    for (const type of ['agent_start', 'turn_end', 'agent_end', 'agent_settled']) proc.emit({ type })
-    assert.equal(await pending, 'end_turn')
-    assert.deepEqual(
-      proc.prompts.map(p => p.message),
-      [`${custom ? 'Custom' : 'Default'} review for module-a`]
-    )
-  })
-
   for (const section of ['Prompts', 'Extensions']) {
     test(`startup info lists ${section.toLowerCase()} from the ${custom ? 'custom' : 'default'} agent directory`, async t => {
       const { customAgent, defaultAgent, project } = resourceFixture(t)

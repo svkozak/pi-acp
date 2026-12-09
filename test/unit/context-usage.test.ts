@@ -36,8 +36,7 @@ function makeSession(proc: FakePiRpcProcess, conn: FakeAgentSideConnection): PiA
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 }
 

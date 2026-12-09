@@ -24,8 +24,7 @@ function setup(proc = new FakePiRpcProcess()) {
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
   const statuses = (toolCallId: string) =>
     conn.updates

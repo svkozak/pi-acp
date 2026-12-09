@@ -42,7 +42,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
-import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slash-commands.js'
+import { parseCommandArgs } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
 import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
@@ -224,13 +224,11 @@ export class PiAcpAgent implements ACPAgent {
         throw e
       }
 
-      const fileCommands = loadSlashCommands(cwd)
       const session = this.sessions.getOrCreate(sessionId, {
         cwd,
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
-        proc,
-        fileCommands
+        proc
       })
 
       this.lastSessionCwd = cwd
@@ -294,7 +292,6 @@ export class PiAcpAgent implements ACPAgent {
 
     this.lastSessionCwd = params.cwd
 
-    const fileCommands = loadSlashCommands(params.cwd)
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
 
     // Pi doesn't support mcpServers, but we accept and store.
@@ -302,7 +299,6 @@ export class PiAcpAgent implements ACPAgent {
       cwd: params.cwd,
       mcpServers: params.mcpServers,
       conn: this.conn,
-      fileCommands,
       piCommand: process.env.PI_ACP_PI_COMMAND
     })
 
@@ -388,7 +384,6 @@ export class PiAcpAgent implements ACPAgent {
         : ''
       : buildStartupInfo({
           cwd: params.cwd,
-          fileCommands,
           piVersion,
           updateNotice
         })
@@ -420,30 +415,22 @@ export class PiAcpAgent implements ACPAgent {
         // notifications for unknown sessions), so the window size is correct before the first prompt.
         await session.publishContextUsage()
 
+        let commands: AvailableCommand[] = []
         try {
-          const pi = (await session.proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
+          const pi = await session.proc.getCommands()
+          commands = toAvailableCommandsFromPiGetCommands(pi, {
             enableSkillCommands,
             includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
+          }).commands
         } catch {
-          // Fall back to file-based prompt templates (legacy behavior).
+          // Built-in commands still work when pi can't list its own.
         }
 
         await this.conn.sessionUpdate({
           sessionId: session.sessionId,
           update: {
             sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
+            availableCommands: mergeCommands(commands, builtinAvailableCommands())
           }
         })
       })()
@@ -472,7 +459,7 @@ export class PiAcpAgent implements ACPAgent {
     const { message, images } = promptToPiMessage(params.prompt)
 
     // Built-in ACP slash command handling (headless-friendly subset).
-    // Note: file-based slash commands are expanded inside session.prompt().
+    // Anything else starting with / goes to pi, which expands templates and skills.
     if (images.length === 0 && message.trimStart().startsWith('/')) {
       const trimmed = message.trim()
       const space = trimmed.indexOf(' ')
@@ -978,7 +965,6 @@ export class PiAcpAgent implements ACPAgent {
       throw err
     }
     const { configOptions, models, modes } = configuration
-    const fileCommands = loadSlashCommands(params.cwd)
 
     // (Optional) ensure mapping stays fresh.
     this.store.upsert({
@@ -1111,30 +1097,22 @@ export class PiAcpAgent implements ACPAgent {
       void (async () => {
         await session.publishContextUsage()
 
+        let commands: AvailableCommand[] = []
         try {
-          const pi = (await proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
+          const pi = await proc.getCommands()
+          commands = toAvailableCommandsFromPiGetCommands(pi, {
             enableSkillCommands,
             includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
+          }).commands
         } catch {
-          // fall back
+          // Built-in commands still work when pi can't list its own.
         }
 
         await this.conn.sessionUpdate({
           sessionId: session.sessionId,
           update: {
             sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
+            availableCommands: mergeCommands(commands, builtinAvailableCommands())
           }
         })
       })()
@@ -1560,14 +1538,7 @@ function projectAgentsSkillDirs(cwd: string): string[] {
   return searched.map(dir => join(dir, '.agents', 'skills'))
 }
 
-function buildStartupInfo(opts: {
-  cwd: string
-  fileCommands: ReturnType<typeof loadSlashCommands>
-  piVersion: string | null
-  updateNotice: string | null
-}): string {
-  void opts.fileCommands
-
+function buildStartupInfo(opts: { cwd: string; piVersion: string | null; updateNotice: string | null }): string {
   const md: string[] = []
 
   if (opts.piVersion) {

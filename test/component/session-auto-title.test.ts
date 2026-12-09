@@ -14,7 +14,6 @@ function createSession(
     mcpServers: [],
     proc: proc as any,
     conn: asAgentConn(conn),
-    fileCommands: [],
     autoTitle: options.autoTitle
   })
 }
