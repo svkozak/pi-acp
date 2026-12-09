@@ -76,3 +76,46 @@ test('PiAcpSession: shows extension errors, naming a failed command or skill', a
   )
   assert.ok(updates.every(u => u.sessionUpdate === 'agent_message_chunk' && u._meta?.piAcp))
 })
+
+test('PiAcpSession: a prompt waits for a run pi started on its own, such as an extension command', async () => {
+  const { proc, session } = newSession()
+  // e.g. an extension command's sendUserMessage, which starts after the command reported `handled`.
+  proc.emit({ type: 'agent_start' })
+  const next = session.prompt('hello')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(proc.prompts.length, 0)
+
+  proc.emit({ type: 'agent_settled' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(
+    proc.prompts.map(p => p.message),
+    ['hello']
+  )
+  for (const type of ['agent_start', 'agent_settled']) proc.emit({ type })
+  assert.equal(await next, 'end_turn')
+})
+
+test('PiAcpSession: a run pi starts while the previous turn settles also delays the next prompt', async () => {
+  const { proc, session } = newSession()
+  const first = session.prompt('one')
+  const second = session.prompt('two')
+  proc.emit({ type: 'agent_start' })
+  proc.emit({ type: 'agent_settled' })
+  // e.g. an extension's agent_settled hook calling sendUserMessage, before 'one' finished settling.
+  proc.emit({ type: 'agent_start' })
+  assert.equal(await first, 'end_turn')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(
+    proc.prompts.map(p => p.message),
+    ['one']
+  )
+
+  proc.emit({ type: 'agent_settled' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(
+    proc.prompts.map(p => p.message),
+    ['one', 'two']
+  )
+  for (const type of ['agent_start', 'agent_settled']) proc.emit({ type })
+  assert.equal(await second, 'end_turn')
+})

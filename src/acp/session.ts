@@ -46,6 +46,8 @@ export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
 type PendingTurn = {
   modelStarted: boolean
   title?: string
+  // pi reported agent_settled; a later agent_start is a run pi started on its own.
+  piSettled?: boolean
   error?: Error
   completionReason: 'end_turn' | 'max_tokens'
   resolve: (reason: StopReason) => void
@@ -337,6 +339,10 @@ export class PiAcpSession {
 
   // Current in-flight turn (if any). Additional prompts are queued.
   private pendingTurn: PendingTurn | null = null
+  // pi is running work no prompt of ours started, e.g. an extension command's sendUserMessage
+  // that began after the command reported `handled`. Prompts wait for it to settle, since pi
+  // rejects a prompt sent while it runs.
+  private untrackedRun = false
   private disposed = false
   private terminalError: Error | null = null
 
@@ -472,7 +478,7 @@ export class PiAcpSession {
       const queued: QueuedTurn = { message, images, title, resolve, reject }
 
       // If a turn is already running, enqueue.
-      if (this.pendingTurn) {
+      if (this.pendingTurn || this.untrackedRun) {
         this.turnQueue.push(queued)
 
         // Best-effort: notify client that a prompt was queued.
@@ -516,7 +522,7 @@ export class PiAcpSession {
       })
       this.emit({
         sessionUpdate: 'session_info_update',
-        _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) } }
+        _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) || this.untrackedRun } }
       })
     }
 
@@ -734,8 +740,11 @@ export class PiAcpSession {
     const reason: StopReason = this.cancelRequested ? 'cancelled' : turn.completionReason
     turn.resolve(reason)
     this.pendingTurn = null
+    // A run pi started while this turn settled (e.g. from an agent_settled hook) goes first.
+    if (!this.untrackedRun) this.startNextQueuedTurn()
+  }
 
-    // Start next queued prompt, if any.
+  private startNextQueuedTurn(): void {
     const next = this.turnQueue.shift()
     if (next) {
       this.emit({
@@ -894,6 +903,7 @@ export class PiAcpSession {
         if (customText) this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } })
         if (
           !this.pendingTurn ||
+          this.pendingTurn.piSettled ||
           !message ||
           typeof message !== 'object' ||
           !('role' in message) ||
@@ -1287,7 +1297,8 @@ export class PiAcpSession {
       }
 
       case 'agent_start': {
-        if (this.pendingTurn) this.pendingTurn.modelStarted = true
+        if (this.pendingTurn && !this.pendingTurn.piSettled) this.pendingTurn.modelStarted = true
+        else this.untrackedRun = true
         break
       }
 
@@ -1305,7 +1316,13 @@ export class PiAcpSession {
 
       case 'agent_settled': {
         this.failUnfinishedToolCalls()
-        if (this.pendingTurn) this.settleTurnGuarded(this.pendingTurn)
+        if (this.untrackedRun) {
+          this.untrackedRun = false
+          if (!this.pendingTurn) this.startNextQueuedTurn()
+        } else if (this.pendingTurn) {
+          this.pendingTurn.piSettled = true
+          this.settleTurnGuarded(this.pendingTurn)
+        }
         break
       }
 
