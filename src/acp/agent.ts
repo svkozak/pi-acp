@@ -6,6 +6,7 @@ import {
   type CancelNotification,
   type CloseSessionRequest,
   type CloseSessionResponse,
+  type ContentBlock,
   type InitializeRequest,
   type InitializeResponse,
   type ListSessionsRequest,
@@ -67,6 +68,12 @@ type AdvertisedModel = {
 
 const MODEL_CONFIG_ID = 'model'
 const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
+
+// pi's terminal trims input before looking for a command; its RPC prompt and steer do not.
+function commandText(message: string): string {
+  const trimmed = message.trimStart()
+  return trimmed.startsWith('/') ? trimmed : message
+}
 
 function builtinAvailableCommands(): AvailableCommand[] {
   return [
@@ -293,6 +300,7 @@ export class PiAcpAgent implements ACPAgent {
       authMethods: getAuthMethods({
         supportsTerminalAuthMeta: (params as any)?.clientCapabilities?._meta?.['terminal-auth'] === true
       }),
+      _meta: { steering: { supported: true } },
       agentCapabilities: {
         loadSession: true,
         mcpCapabilities: { http: false, sse: false },
@@ -477,6 +485,53 @@ export class PiAcpAgent implements ACPAgent {
     // Terminal Auth is handled out-of-band by re-launching the binary with `--terminal-login`.
     // If the client calls `authenticate` anyway, we can no-op successfully.
     return
+  }
+
+  async extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (method === '_session/steering') {
+      return this.steering(params)
+    }
+    throw RequestError.methodNotFound(method)
+  }
+
+  private async steering(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const sessionId = params.sessionId
+    if (typeof sessionId !== 'string' || !Array.isArray(params.prompt)) {
+      throw RequestError.invalidParams('sessionId and prompt are required')
+    }
+
+    const prompt = params.prompt as ContentBlock[]
+    const session = await this.restoreSession(sessionId)
+
+    if (session.isRunning) {
+      const { message, images } = promptToPiMessage(prompt)
+      try {
+        await session.steer(commandText(message), images)
+        return { outcome: 'injected' }
+      } catch {
+        return { outcome: 'failed' }
+      }
+    }
+
+    const meta = params._meta as { steering?: { idleBehavior?: unknown } } | undefined
+    if (meta?.steering?.idleBehavior === 'promptRequired') {
+      return { outcome: 'promptRequired', reason: 'noRunningTurn' }
+    }
+    if (session.isClosed) return { outcome: 'failed' }
+
+    // Idle: run it as an ordinary prompt. No prompt response is owed, so errors are shown as text.
+    void this.runPrompt({ sessionId, prompt }).catch(error =>
+      this.conn
+        .sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `Error: ${toPromptError(error).message}` }
+          }
+        })
+        .catch(() => {})
+    )
+    return { outcome: 'startedNewTurn', detached: true }
   }
 
   async prompt(params: PromptRequest): Promise<PromptResponse> {
@@ -925,9 +980,9 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    // pi's terminal trims input before looking for a command; its RPC prompt does not.
-    const piMessage = message.trimStart().startsWith('/') ? message.trimStart() : message
-    return { stopReason: await session.prompt(piMessage, images, promptToSessionTitle(params.prompt) ?? undefined) }
+    return {
+      stopReason: await session.prompt(commandText(message), images, promptToSessionTitle(params.prompt) ?? undefined)
+    }
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {

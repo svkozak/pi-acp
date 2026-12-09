@@ -358,6 +358,7 @@ export class PiAcpSession {
   // that began after the command reported `handled`. Prompts wait for it to settle, since pi
   // rejects a prompt sent while it runs.
   private untrackedRun = false
+  private readonly steersInFlight = new Set<Promise<void>>()
   private disposed = false
   private terminalError: Error | null = null
 
@@ -537,6 +538,24 @@ export class PiAcpSession {
     return turnPromise
   }
 
+  // pi delivers steering messages sent while it is idle, or while a run is being cancelled, with the
+  // next prompt, so only a run pi hasn't finished takes them.
+  get isRunning(): boolean {
+    if (this.cancelRequested) return false
+    return this.untrackedRun || (this.pendingTurn !== null && !this.pendingTurn.piSettled)
+  }
+
+  /** Inject a message into the running turn. Callers must check `isRunning` first. */
+  async steer(message: string, images: unknown[] = []): Promise<void> {
+    const steer = this.proc.steer(message, images)
+    this.steersInFlight.add(steer)
+    try {
+      await steer
+    } finally {
+      this.steersInFlight.delete(steer)
+    }
+  }
+
   async cancel(): Promise<void> {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
@@ -556,8 +575,19 @@ export class PiAcpSession {
       })
     }
 
+    // pi keeps queued steering messages across an abort and delivers them with the next prompt.
+    // Not awaited before abort, so a new prompt can't slip in between and be aborted. pi handles
+    // commands concurrently, so steers it hasn't queued yet must finish first or clear_queue misses them.
+    const steers = [...this.steersInFlight]
+    const clear = () => this.proc.clearQueue().catch(() => {})
+    const cleared = steers.length
+      ? Promise.allSettled(steers).then(clear)
+      : this.pendingTurn || this.untrackedRun
+        ? clear()
+        : undefined
+
     // Abort the currently running turn (if any). If nothing is running, this is a no-op.
-    await this.proc.abort()
+    await Promise.all([cleared, this.proc.abort()])
   }
 
   async setSessionName(name: string): Promise<void> {
@@ -1355,7 +1385,11 @@ export class PiAcpSession {
 
       case 'agent_start': {
         if (this.pendingTurn && !this.pendingTurn.piSettled) this.pendingTurn.modelStarted = true
-        else this.untrackedRun = true
+        else {
+          this.untrackedRun = true
+          // A cancel before this run doesn't apply to it; a settling turn still needs its cancelled reason.
+          if (!this.pendingTurn) this.cancelRequested = false
+        }
         break
       }
 
