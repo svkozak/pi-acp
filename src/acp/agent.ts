@@ -445,16 +445,19 @@ export class PiAcpAgent implements ACPAgent {
     piCommands: PiCommand[] | null,
     enableSkillCommands: boolean
   ): Promise<void> {
-    await this.conn.sessionUpdate({
-      sessionId,
-      update: {
-        sessionUpdate: 'available_commands_update',
-        availableCommands: mergeCommands(
-          builtinAvailableCommands(),
-          toAvailableCommands(piCommands ?? [], { enableSkillCommands })
-        )
-      }
-    })
+    // Sent from a timer after the response, so a client that already left must not crash pi-acp.
+    await this.conn
+      .sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: mergeCommands(
+            builtinAvailableCommands(),
+            toAvailableCommands(piCommands ?? [], { enableSkillCommands })
+          )
+        }
+      })
+      .catch(() => {})
   }
 
   async authenticate(_params: AuthenticateRequest) {
