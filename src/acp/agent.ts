@@ -412,7 +412,7 @@ export class PiAcpAgent implements ACPAgent {
     const quietStartup = getQuietStartup(params.cwd)
     const checkForUpdates = isUpdateCheckEnabled()
     // Each probe blocks session/new, so skip `pi --version` when nothing will show it.
-    const piVersion = !quietStartup || checkForUpdates ? getInstalledPiVersion() : null
+    const piVersion = !quietStartup || checkForUpdates ? getInstalledPiVersion(params.cwd) : null
     const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
@@ -1580,12 +1580,12 @@ export function isUpdateCheckEnabled(env: NodeJS.ProcessEnv = process.env): bool
 }
 
 /** Version of the pi that sessions run (honoring PI_ACP_PI_COMMAND), or null if it can't be read. */
-function getInstalledPiVersion(): string | null {
+function getInstalledPiVersion(cwd: string): string | null {
   const cmd = getPiCommand(process.env.PI_ACP_PI_COMMAND)
   // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
   const run = shouldUseShellForPiCommand(cmd) ? crossSpawn.sync : spawnSync
   try {
-    const res = run(cmd, ['--version'], { encoding: 'utf-8', timeout: PI_VERSION_TIMEOUT_MS })
+    const res = run(cmd, ['--version'], { cwd, encoding: 'utf-8', timeout: PI_VERSION_TIMEOUT_MS })
     if (res.status !== 0) return null
     const version = (String(res.stdout ?? '').trim() || String(res.stderr ?? '').trim()).replace(/^v/i, '')
     return version || null
