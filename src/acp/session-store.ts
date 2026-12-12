@@ -5,6 +5,8 @@ import { getPiAcpSessionMapPath } from './paths.js'
 export type StoredSession = {
   sessionId: string
   cwd: string
+  additionalDirectories?: string[]
+  rootsPromptPath?: string
   sessionFile: string
   updatedAt: string
 }
@@ -48,14 +50,27 @@ export class SessionStore {
     return db.sessions[sessionId] ?? null
   }
 
-  upsert(entry: { sessionId: string; cwd: string; sessionFile: string }): void {
+  upsert(entry: {
+    sessionId: string
+    cwd: string
+    additionalDirectories?: string[]
+    rootsPromptPath?: string | null
+    sessionFile: string
+  }): void {
     const db = loadFile(this.path)
-    db.sessions[entry.sessionId] = {
+    const stored: StoredSession = {
       sessionId: entry.sessionId,
       cwd: entry.cwd,
       sessionFile: entry.sessionFile,
       updatedAt: new Date().toISOString()
     }
+    if (entry.additionalDirectories && entry.additionalDirectories.length > 0) {
+      stored.additionalDirectories = [...entry.additionalDirectories]
+    }
+    if (entry.rootsPromptPath) {
+      stored.rootsPromptPath = entry.rootsPromptPath
+    }
+    db.sessions[entry.sessionId] = stored
     saveFile(this.path, db)
   }
 

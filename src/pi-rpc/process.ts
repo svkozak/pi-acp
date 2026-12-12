@@ -1,4 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import * as readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import crossSpawn from 'cross-spawn'
@@ -129,6 +131,8 @@ type SpawnParams = {
   piCommand?: string
   /** If set, pi will persist the session to this exact file (via `--session <path>`). */
   sessionPath?: string
+  /** If set, an existing absolute file path passed to pi via `--append-system-prompt <path>`. */
+  appendSystemPromptPath?: string
 }
 
 export class PiRpcProcess {
@@ -259,6 +263,14 @@ export class PiRpcProcess {
     // (e.g. MCP extensions, prompt templates for workflows).
     const args = ['--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
+    if (params.appendSystemPromptPath) {
+      if (!isAbsolute(params.appendSystemPromptPath) || !existsSync(params.appendSystemPromptPath)) {
+        throw new PiRpcSpawnError(
+          `Could not start pi: append-system-prompt file missing or non-absolute (${params.appendSystemPromptPath}).`
+        )
+      }
+      args.push('--append-system-prompt', params.appendSystemPromptPath)
+    }
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
     const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn

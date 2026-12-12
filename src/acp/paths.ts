@@ -13,3 +13,7 @@ export function getPiAcpDir(): string {
 export function getPiAcpSessionMapPath(): string {
   return join(getPiAcpDir(), 'session-map.json')
 }
+
+export function getPiAcpRootsDir(): string {
+  return join(getPiAcpDir(), 'roots')
+}
