@@ -52,7 +52,14 @@ import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-setti
 import { parsePiCommands, toAvailableCommands, type PiCommand } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { toPromptError } from './prompt-error.js'
-import { isAbsolute } from 'node:path'
+import {
+  collectAdditionalRootContext,
+  deleteRootsPromptFile,
+  getRootsPromptFilePath,
+  normalizeAdditionalDirectories,
+  writeRootsPromptFile
+} from './workspace-roots.js'
+import { resolve as resolvePath } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
 import { join, dirname } from 'node:path'
@@ -165,7 +172,10 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   private cleanupFailedNewSession(sessionId: string, state?: any | null): void {
+    const existing = this.sessions.maybeGet(sessionId)
     this.sessions.close(sessionId)
+    deleteRootsPromptFile(existing?.rootsPromptPath)
+    deleteRootsPromptFile(getRootsPromptFilePath(sessionId))
 
     const sessionFile =
       typeof state?.sessionFile === 'string' && state.sessionFile.trim()
@@ -183,10 +193,16 @@ export class PiAcpAgent implements ACPAgent {
     this.store.delete(sessionId)
   }
 
-  private findStoredSession(sessionId: string): { cwd: string; sessionFile: string } | null {
+  private findStoredSession(
+    sessionId: string
+  ): { cwd: string; additionalDirectories?: string[]; sessionFile: string } | null {
     const stored = this.store.get(sessionId)
     if (stored?.cwd && stored?.sessionFile) {
-      return { cwd: stored.cwd, sessionFile: stored.sessionFile }
+      return {
+        cwd: stored.cwd,
+        additionalDirectories: stored.additionalDirectories,
+        sessionFile: stored.sessionFile
+      }
     }
 
     const piSession = findPiSession(sessionId)
@@ -220,6 +236,7 @@ export class PiAcpAgent implements ACPAgent {
     sessionId: string,
     opts?: {
       cwd?: string
+      additionalDirectories?: string[]
       mcpServers?: LoadSessionRequest['mcpServers']
       /** session/load announces the session itself, after replaying its history. */
       announce?: boolean
@@ -229,8 +246,16 @@ export class PiAcpAgent implements ACPAgent {
     if (existing && !(existing.isClosed && this.canRestart(sessionId))) return existing
     if (existing) {
       // pi exited (e.g. it crashed); a fresh process picks the session up from its file.
+      const prevRootsPromptPath = existing.rootsPromptPath
       this.sessions.close(sessionId)
-      opts ??= { cwd: existing.cwd, mcpServers: existing.mcpServers }
+      if (prevRootsPromptPath && prevRootsPromptPath !== getRootsPromptFilePath(sessionId)) {
+        deleteRootsPromptFile(prevRootsPromptPath)
+      }
+      opts ??= {
+        cwd: existing.cwd,
+        additionalDirectories: existing.additionalDirectories,
+        mcpServers: existing.mcpServers
+      }
     }
 
     const inFlight = this.restoringSessions.get(sessionId)
@@ -243,13 +268,24 @@ export class PiAcpAgent implements ACPAgent {
       }
 
       const cwd = opts?.cwd ?? stored.cwd
+      const additionalDirectories =
+        opts?.additionalDirectories !== undefined ? opts.additionalDirectories : (stored.additionalDirectories ?? [])
+
+      let rootsPromptPath: string | null = null
+      if (additionalDirectories.length > 0) {
+        const { promptAddendum } = collectAdditionalRootContext(cwd, additionalDirectories, getAgentDir())
+        rootsPromptPath = writeRootsPromptFile(sessionId, promptAddendum)
+      } else {
+        deleteRootsPromptFile(getRootsPromptFilePath(sessionId))
+      }
 
       let proc: PiRpcProcess
       try {
         proc = await PiRpcProcess.spawn({
           cwd,
           sessionPath: stored.sessionFile,
-          piCommand: process.env.PI_ACP_PI_COMMAND
+          piCommand: process.env.PI_ACP_PI_COMMAND,
+          ...(rootsPromptPath ? { appendSystemPromptPath: rootsPromptPath } : {})
         })
       } catch (e: any) {
         if (e?.name === 'PiRpcSpawnError') {
@@ -260,6 +296,8 @@ export class PiAcpAgent implements ACPAgent {
 
       const session = this.sessions.getOrCreate(sessionId, {
         cwd,
+        additionalDirectories,
+        rootsPromptPath,
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
         proc
@@ -267,7 +305,7 @@ export class PiAcpAgent implements ACPAgent {
       if (opts?.announce !== false) session.announce()
 
       this.lastSessionCwd = cwd
-      this.store.upsert({ sessionId, cwd, sessionFile: stored.sessionFile })
+      this.store.upsert({ sessionId, cwd, additionalDirectories, sessionFile: stored.sessionFile })
       const title = readPiSessionTitle(stored.sessionFile)
       if (title) await session.publishTitle(title, null)
 
@@ -314,24 +352,25 @@ export class PiAcpAgent implements ACPAgent {
           // Enables a native session picker in clients that support it.
           list: {},
           close: {},
-          delete: {}
+          delete: {},
+          additionalDirectories: {}
         }
       }
     }
   }
 
   async newSession(params: NewSessionRequest) {
-    if (!isAbsolute(params.cwd)) {
-      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
-    }
+    const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
+    const cwd = resolvePath(params.cwd)
 
-    this.lastSessionCwd = params.cwd
+    this.lastSessionCwd = cwd
 
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
+    const enableSkillCommands = getEnableSkillCommands(cwd)
 
     // Pi doesn't support mcpServers, but we accept and store.
     const session = await this.sessions.create({
-      cwd: params.cwd,
+      cwd,
+      additionalDirectories,
       mcpServers: params.mcpServers,
       conn: this.conn,
       piCommand: process.env.PI_ACP_PI_COMMAND
@@ -417,12 +456,19 @@ export class PiAcpAgent implements ACPAgent {
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
     // the "New version available" notice (if any) since it's high-signal and actionable.
+    const additionalContextFiles =
+      additionalDirectories.length > 0
+        ? collectAdditionalRootContext(cwd, additionalDirectories, getAgentDir()).contextFiles
+        : []
+
     const preludeText = quietStartup
       ? updateNotice
         ? updateNotice + '\n'
         : ''
       : buildStartupInfo({
-          cwd: params.cwd,
+          cwd,
+          additionalDirectories,
+          additionalContextFiles,
           piCommands,
           piVersion,
           updateNotice
@@ -986,7 +1032,10 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    const existing = this.sessions.maybeGet(params.sessionId)
     this.sessions.close(params.sessionId)
+    deleteRootsPromptFile(existing?.rootsPromptPath)
+    deleteRootsPromptFile(getRootsPromptFilePath(params.sessionId))
     return {}
   }
 
@@ -1013,12 +1062,16 @@ export class PiAcpAgent implements ACPAgent {
     const PAGE_SIZE = 50
     const page = filtered.slice(start, start + PAGE_SIZE)
 
-    const sessions: SessionInfo[] = page.map(s => ({
-      sessionId: s.sessionId,
-      cwd: s.cwd,
-      title: s.title,
-      updatedAt: s.updatedAt
-    }))
+    const sessions: SessionInfo[] = page.map(s => {
+      const stored = this.store.get(s.sessionId)
+      return {
+        sessionId: s.sessionId,
+        cwd: s.cwd,
+        ...(stored?.additionalDirectories?.length ? { additionalDirectories: stored.additionalDirectories } : {}),
+        title: s.title,
+        updatedAt: s.updatedAt
+      }
+    })
 
     const nextCursor = start + PAGE_SIZE < filtered.length ? String(start + PAGE_SIZE) : null
 
@@ -1026,25 +1079,29 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
-    if (!isAbsolute(params.cwd)) {
-      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
-    }
+    const additionalDirectories = normalizeAdditionalDirectories(params.cwd, params.additionalDirectories)
+    const cwd = resolvePath(params.cwd)
 
     // If the client is re-loading a session that is already active, tear down the existing
     // pi subprocess so we can start fresh and re-advertise commands reliably.
     // (Some clients may call session/load when restoring from history.)
+    const existing = this.sessions.maybeGet(params.sessionId)
     this.sessions.close(params.sessionId)
+    if (existing?.rootsPromptPath && existing.rootsPromptPath !== getRootsPromptFilePath(params.sessionId)) {
+      deleteRootsPromptFile(existing.rootsPromptPath)
+    }
 
-    this.lastSessionCwd = params.cwd
+    this.lastSessionCwd = cwd
 
     const stored = this.findStoredSession(params.sessionId)
     if (!stored) {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
 
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
+    const enableSkillCommands = getEnableSkillCommands(cwd)
     const session = await this.restoreSession(params.sessionId, {
-      cwd: params.cwd,
+      cwd,
+      additionalDirectories,
       mcpServers: params.mcpServers,
       announce: false
     })
@@ -1063,7 +1120,8 @@ export class PiAcpAgent implements ACPAgent {
     try {
       this.store.upsert({
         sessionId: params.sessionId,
-        cwd: params.cwd,
+        cwd,
+        additionalDirectories,
         sessionFile: stored.sessionFile
       })
 
@@ -1214,7 +1272,10 @@ export class PiAcpAgent implements ACPAgent {
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+    const existing = this.sessions.maybeGet(params.sessionId)
     this.sessions.close(params.sessionId)
+    deleteRootsPromptFile(existing?.rootsPromptPath)
+    deleteRootsPromptFile(getRootsPromptFilePath(params.sessionId))
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
 
@@ -1619,6 +1680,8 @@ function buildUpdateNotice(installed: string): string | null {
 
 function buildStartupInfo(opts: {
   cwd: string
+  additionalDirectories?: string[]
+  additionalContextFiles?: string[]
   piCommands: PiCommand[] | null
   piVersion: string | null
   updateNotice: string | null
@@ -1640,10 +1703,17 @@ function buildStartupInfo(opts: {
     md.push('')
   }
 
+  if (opts.additionalDirectories && opts.additionalDirectories.length > 0) {
+    addSection('Workspace Roots', [opts.cwd, ...opts.additionalDirectories])
+  }
+
   // Context
   const contextItems: string[] = []
   const contextPath = join(opts.cwd, 'AGENTS.md')
   if (existsSync(contextPath)) contextItems.push(contextPath)
+  for (const extraContext of opts.additionalContextFiles ?? []) {
+    if (!contextItems.includes(extraContext)) contextItems.push(extraContext)
+  }
   addSection('Context', contextItems)
 
   // pi reports the skills and prompt templates it actually loaded, so trust, settings and packages

@@ -20,6 +20,8 @@ import {
 } from '../pi-rpc/process.js'
 import { toPromptError } from './prompt-error.js'
 import { SessionStore } from './session-store.js'
+import { getAgentDir } from './pi-settings.js'
+import { collectAdditionalRootContext, deleteRootsPromptFile, writeRootsPromptFile } from './workspace-roots.js'
 import {
   bashCommand,
   bashExitCode,
@@ -36,6 +38,8 @@ import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi
 
 type SessionCreateParams = {
   cwd: string
+  additionalDirectories?: string[]
+  rootsPromptPath?: string | null
   mcpServers: McpServer[]
   conn: AgentSideConnection
   piCommand?: string
@@ -249,15 +253,24 @@ export class SessionManager {
   }
 
   async create(params: SessionCreateParams): Promise<PiAcpSession> {
+    const additionalDirectories = params.additionalDirectories ? [...params.additionalDirectories] : []
+    let rootsPromptPath: string | null = null
+    if (additionalDirectories.length > 0) {
+      const { promptAddendum } = collectAdditionalRootContext(params.cwd, additionalDirectories, getAgentDir())
+      rootsPromptPath = writeRootsPromptFile(crypto.randomUUID(), promptAddendum)
+    }
+
     // Let pi manage session persistence in its default location (~/.pi/agent/sessions/...)
     // so sessions are visible to the regular `pi` CLI.
     let proc: PiRpcProcess
     try {
       proc = await PiRpcProcess.spawn({
         cwd: params.cwd,
-        piCommand: params.piCommand
+        piCommand: params.piCommand,
+        ...(rootsPromptPath ? { appendSystemPromptPath: rootsPromptPath } : {})
       })
     } catch (e) {
+      deleteRootsPromptFile(rootsPromptPath)
       if (e instanceof PiRpcSpawnError) {
         throw RequestError.internalError({ code: e.code }, e.message)
       }
@@ -275,12 +288,14 @@ export class SessionManager {
     const sessionFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
 
     if (sessionFile) {
-      this.store.upsert({ sessionId, cwd: params.cwd, sessionFile })
+      this.store.upsert({ sessionId, cwd: params.cwd, additionalDirectories, sessionFile })
     }
 
     const session = new PiAcpSession({
       sessionId,
       cwd: params.cwd,
+      additionalDirectories,
+      rootsPromptPath,
       mcpServers: params.mcpServers,
       proc,
       conn: params.conn,
@@ -312,6 +327,8 @@ export class SessionManager {
     const session = new PiAcpSession({
       sessionId,
       cwd: params.cwd,
+      additionalDirectories: params.additionalDirectories ?? [],
+      rootsPromptPath: params.rootsPromptPath ?? null,
       mcpServers: params.mcpServers,
       proc: params.proc,
       conn: params.conn,
@@ -327,6 +344,8 @@ export class SessionManager {
 export class PiAcpSession {
   readonly sessionId: string
   readonly cwd: string
+  readonly additionalDirectories: string[]
+  readonly rootsPromptPath: string | null
   readonly mcpServers: McpServer[]
 
   private startupInfo: string | null = null
@@ -422,6 +441,8 @@ export class PiAcpSession {
   constructor(opts: {
     sessionId: string
     cwd: string
+    additionalDirectories?: string[]
+    rootsPromptPath?: string | null
     mcpServers: McpServer[]
     proc: PiRpcProcess
     conn: AgentSideConnection
@@ -431,6 +452,8 @@ export class PiAcpSession {
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
+    this.additionalDirectories = opts.additionalDirectories ? [...opts.additionalDirectories] : []
+    this.rootsPromptPath = opts.rootsPromptPath ?? null
     this.mcpServers = opts.mcpServers
     this.proc = opts.proc
     this.conn = opts.conn
