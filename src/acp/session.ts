@@ -288,7 +288,13 @@ export class SessionManager {
     const sessionFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
 
     if (sessionFile) {
-      this.store.upsert({ sessionId, cwd: params.cwd, additionalDirectories, sessionFile })
+      this.store.upsert({
+        sessionId,
+        cwd: params.cwd,
+        ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+        ...(rootsPromptPath ? { rootsPromptPath } : {}),
+        sessionFile
+      })
     }
 
     const session = new PiAcpSession({

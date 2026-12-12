@@ -57,6 +57,7 @@ import {
   deleteRootsPromptFile,
   getRootsPromptFilePath,
   normalizeAdditionalDirectories,
+  pathsReferToSameDirectory,
   writeRootsPromptFile
 } from './workspace-roots.js'
 import { resolve as resolvePath } from 'node:path'
@@ -172,15 +173,15 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   private cleanupFailedNewSession(sessionId: string, state?: any | null): void {
-    const existing = this.sessions.maybeGet(sessionId)
+    const existing = this.sessions.maybeGet?.(sessionId)
+    const stored = this.store.get(sessionId)
     this.sessions.close(sessionId)
     deleteRootsPromptFile(existing?.rootsPromptPath)
+    deleteRootsPromptFile(stored?.rootsPromptPath)
     deleteRootsPromptFile(getRootsPromptFilePath(sessionId))
 
     const sessionFile =
-      typeof state?.sessionFile === 'string' && state.sessionFile.trim()
-        ? state.sessionFile
-        : this.store.get(sessionId)?.sessionFile
+      typeof state?.sessionFile === 'string' && state.sessionFile.trim() ? state.sessionFile : stored?.sessionFile
 
     if (typeof sessionFile === 'string' && sessionFile.trim()) {
       try {
@@ -195,12 +196,13 @@ export class PiAcpAgent implements ACPAgent {
 
   private findStoredSession(
     sessionId: string
-  ): { cwd: string; additionalDirectories?: string[]; sessionFile: string } | null {
+  ): { cwd: string; additionalDirectories?: string[]; rootsPromptPath?: string; sessionFile: string } | null {
     const stored = this.store.get(sessionId)
     if (stored?.cwd && stored?.sessionFile) {
       return {
         cwd: stored.cwd,
         additionalDirectories: stored.additionalDirectories,
+        rootsPromptPath: stored.rootsPromptPath,
         sessionFile: stored.sessionFile
       }
     }
@@ -271,12 +273,17 @@ export class PiAcpAgent implements ACPAgent {
       const additionalDirectories =
         opts?.additionalDirectories !== undefined ? opts.additionalDirectories : (stored.additionalDirectories ?? [])
 
+      const targetRootsPath = getRootsPromptFilePath(sessionId)
+      if (stored.rootsPromptPath && stored.rootsPromptPath !== targetRootsPath) {
+        deleteRootsPromptFile(stored.rootsPromptPath)
+      }
+
       let rootsPromptPath: string | null = null
       if (additionalDirectories.length > 0) {
         const { promptAddendum } = collectAdditionalRootContext(cwd, additionalDirectories, getAgentDir())
         rootsPromptPath = writeRootsPromptFile(sessionId, promptAddendum)
       } else {
-        deleteRootsPromptFile(getRootsPromptFilePath(sessionId))
+        deleteRootsPromptFile(targetRootsPath)
       }
 
       let proc: PiRpcProcess
@@ -305,7 +312,13 @@ export class PiAcpAgent implements ACPAgent {
       if (opts?.announce !== false) session.announce()
 
       this.lastSessionCwd = cwd
-      this.store.upsert({ sessionId, cwd, additionalDirectories, sessionFile: stored.sessionFile })
+      this.store.upsert({
+        sessionId,
+        cwd,
+        ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+        ...(rootsPromptPath ? { rootsPromptPath } : {}),
+        sessionFile: stored.sessionFile
+      })
       const title = readPiSessionTitle(stored.sessionFile)
       if (title) await session.publishTitle(title, null)
 
@@ -1032,9 +1045,11 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-    const existing = this.sessions.maybeGet(params.sessionId)
+    const existing = this.sessions.maybeGet?.(params.sessionId)
+    const stored = this.store.get(params.sessionId)
     this.sessions.close(params.sessionId)
     deleteRootsPromptFile(existing?.rootsPromptPath)
+    deleteRootsPromptFile(stored?.rootsPromptPath)
     deleteRootsPromptFile(getRootsPromptFilePath(params.sessionId))
     return {}
   }
@@ -1052,7 +1067,14 @@ export class PiAcpAgent implements ACPAgent {
     const all = listPiSessions()
 
     const effectiveCwd = (params as any).cwd ?? this.lastSessionCwd
-    const filtered = effectiveCwd ? all.filter(s => s.cwd === effectiveCwd) : all
+    const filtered = effectiveCwd
+      ? all.filter(s => {
+          if (s.cwd === effectiveCwd) return true
+          const stored = this.store.get(s.sessionId)
+          if (stored?.cwd === effectiveCwd) return true
+          return pathsReferToSameDirectory(s.cwd, effectiveCwd)
+        })
+      : all
 
     // Cursor-based pagination (opaque cursor). For MVP, we use a simple numeric offset.
     // If cursor is invalid, treat as 0.
@@ -1066,7 +1088,7 @@ export class PiAcpAgent implements ACPAgent {
       const stored = this.store.get(s.sessionId)
       return {
         sessionId: s.sessionId,
-        cwd: s.cwd,
+        cwd: stored?.cwd ?? s.cwd,
         ...(stored?.additionalDirectories?.length ? { additionalDirectories: stored.additionalDirectories } : {}),
         title: s.title,
         updatedAt: s.updatedAt
@@ -1085,7 +1107,7 @@ export class PiAcpAgent implements ACPAgent {
     // If the client is re-loading a session that is already active, tear down the existing
     // pi subprocess so we can start fresh and re-advertise commands reliably.
     // (Some clients may call session/load when restoring from history.)
-    const existing = this.sessions.maybeGet(params.sessionId)
+    const existing = this.sessions.maybeGet?.(params.sessionId)
     this.sessions.close(params.sessionId)
     if (existing?.rootsPromptPath && existing.rootsPromptPath !== getRootsPromptFilePath(params.sessionId)) {
       deleteRootsPromptFile(existing.rootsPromptPath)
@@ -1121,7 +1143,8 @@ export class PiAcpAgent implements ACPAgent {
       this.store.upsert({
         sessionId: params.sessionId,
         cwd,
-        additionalDirectories,
+        ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+        ...(session.rootsPromptPath ? { rootsPromptPath: session.rootsPromptPath } : {}),
         sessionFile: stored.sessionFile
       })
 
@@ -1272,11 +1295,12 @@ export class PiAcpAgent implements ACPAgent {
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
-    const existing = this.sessions.maybeGet(params.sessionId)
+    const existing = this.sessions.maybeGet?.(params.sessionId)
+    const stored = this.store.get(params.sessionId)
     this.sessions.close(params.sessionId)
     deleteRootsPromptFile(existing?.rootsPromptPath)
+    deleteRootsPromptFile(stored?.rootsPromptPath)
     deleteRootsPromptFile(getRootsPromptFilePath(params.sessionId))
-    const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
 
     // Per ACP session/delete semantics, deleting a session that does not

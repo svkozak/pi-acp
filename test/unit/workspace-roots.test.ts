@@ -12,6 +12,8 @@ import {
   writeRootsPromptFile
 } from '../../src/acp/workspace-roots.js'
 
+const DIR_LINK_TYPE = process.platform === 'win32' ? 'junction' : 'dir'
+
 test('normalizeAdditionalDirectories rejects relative, empty, and NUL paths with -32602', () => {
   const cwd = resolvePath(tmpdir(), 'primary-root')
 
@@ -40,7 +42,7 @@ test('normalizeAdditionalDirectories deduplicates only exact lexical duplicates 
   const otherRoot = join(work, 'other')
   mkdirSync(realRoot, { recursive: true })
   mkdirSync(otherRoot, { recursive: true })
-  symlinkSync(realRoot, aliasRoot)
+  symlinkSync(realRoot, aliasRoot, DIR_LINK_TYPE)
 
   const normalized = normalizeAdditionalDirectories(realRoot, [
     realRoot,
@@ -73,11 +75,22 @@ test('collectAdditionalRootContext deduplicates symlinked global/ancestor instru
   writeFileSync(join(work, 'parent', 'AGENTS.md'), 'PARENT_INSTRUCTIONS\n')
   // Primary instruction file + symlink alias to primary
   writeFileSync(join(primary, 'AGENTS.md'), 'PRIMARY_INSTRUCTIONS\n')
-  symlinkSync(primary, aliasOfPrimary)
+  symlinkSync(primary, aliasOfPrimary, DIR_LINK_TYPE)
 
-  // Global ~/.pi/agent/AGENTS.md symlink pointing to an additional root's AGENTS.md
+  // Global ~/.pi/agent/AGENTS.md symlink (or junctioned agentDir on Windows without file-symlink privilege)
   writeFileSync(join(symlinkedSharedRoot, 'AGENTS.md'), 'SHARED_GLOBAL_INSTRUCTIONS\n')
-  symlinkSync(join(symlinkedSharedRoot, 'AGENTS.md'), join(agentDir, 'AGENTS.md'))
+  let effectiveAgentDir = agentDir
+  try {
+    symlinkSync(join(symlinkedSharedRoot, 'AGENTS.md'), join(agentDir, 'AGENTS.md'), 'file')
+  } catch (err: any) {
+    if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EINVAL')) {
+      const junctionAgentDir = join(work, 'agent-dir-junction')
+      symlinkSync(symlinkedSharedRoot, junctionAgentDir, 'junction')
+      effectiveAgentDir = junctionAgentDir
+    } else {
+      throw err
+    }
+  }
 
   // Distinct instruction files in duplicate basenames, unicode, nested, and oversized file
   writeFileSync(join(duplicateBaseA, 'AGENTS.md'), 'APP_A_RULES\n')
@@ -95,7 +108,7 @@ test('collectAdditionalRootContext deduplicates symlinked global/ancestor instru
     nestedRoot,
     missingRoot
   ]
-  const ctx = collectAdditionalRootContext(primary, roots, agentDir)
+  const ctx = collectAdditionalRootContext(primary, roots, effectiveAgentDir)
 
   // All roots appear in the addendum, including symlink alias and missing root marker
   assert.ok(ctx.promptAddendum.includes(`- ${aliasOfPrimary}`))

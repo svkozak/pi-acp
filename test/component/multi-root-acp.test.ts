@@ -86,9 +86,11 @@ rl.on('line', (line) => {
     process.stdout.write(JSON.stringify({ type: 'agent_start' }) + '\\n');
     process.stdout.write(JSON.stringify({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'OK:' + msg.message } }) + '\\n');
     process.stdout.write(JSON.stringify({ type: 'agent_end', messages: [] }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\\n');
   } else if (msg.type === 'abort') {
     reply({});
     process.stdout.write(JSON.stringify({ type: 'agent_end', messages: [] }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'agent_settled' }) + '\\n');
   } else {
     reply({});
   }
@@ -106,40 +108,54 @@ function readSpawns(logPath: string): Array<{ pid: number; cwd: string; args: st
     .map(line => JSON.parse(line) as { pid: number; cwd: string; args: string[] })
 }
 
-test('PiAcpAgent multi-root: capability, B1 no --skill, B2 alias preservation & -32602, B3 load/crash, B4 roots file lifecycle, single-root invariance', async () => {
-  const work = mkdtempSync(join(tmpdir(), 'pi-acp-multiroot-comp-'))
-  const agentDir = join(work, 'pi-agent-dir')
-  const primary = join(work, 'real')
-  const alias = join(work, 'alias')
-  const extra = join(work, 'extra')
-  const spawnsLog = join(work, 'spawns.jsonl')
-  const sessionId = 'sess-multiroot-1'
-  const sessionFile = join(agentDir, 'sessions', '--real--', '0001_sess.jsonl')
+test(
+  'PiAcpAgent multi-root: capability, B1 no --skill, B2 alias preservation & -32602, B3 load/crash, B4 roots file lifecycle, single-root invariance',
+  { timeout: 10_000 },
+  async t => {
+    const work = mkdtempSync(join(tmpdir(), 'pi-acp-multiroot-comp-'))
+    const agentDir = join(work, 'pi-agent-dir')
+    const primary = join(work, 'real')
+    const alias = join(work, 'alias')
+    const extra = join(work, 'extra')
+    const spawnsLog = join(work, 'spawns.jsonl')
+    const sessionId = 'sess-multiroot-1'
+    const sessionFile = join(agentDir, 'sessions', '--real--', '0001_sess.jsonl')
 
-  mkdirSync(agentDir, { recursive: true })
-  mkdirSync(primary, { recursive: true })
-  mkdirSync(join(extra, '.pi', 'skills', 'x'), { recursive: true })
-  mkdirSync(join(extra, '.agents', 'skills', 'y'), { recursive: true })
-  symlinkSync(primary, alias)
+    mkdirSync(agentDir, { recursive: true })
+    mkdirSync(primary, { recursive: true })
+    mkdirSync(join(extra, '.pi', 'skills', 'x'), { recursive: true })
+    mkdirSync(join(extra, '.agents', 'skills', 'y'), { recursive: true })
+    symlinkSync(primary, alias, process.platform === 'win32' ? 'junction' : 'dir')
 
-  writeFileSync(join(primary, 'AGENTS.md'), 'PRIMARY_DOC_ONCE\n')
-  writeFileSync(join(extra, 'AGENTS.md'), 'EXTRA_ROOT_DOC\n')
-  writeFileSync(join(extra, '.pi', 'skills', 'x', 'SKILL.md'), '# Skill X\n')
-  writeFileSync(join(extra, '.agents', 'skills', 'y', 'SKILL.md'), '# Skill Y\n')
+    writeFileSync(join(primary, 'AGENTS.md'), 'PRIMARY_DOC_ONCE\n')
+    writeFileSync(join(extra, 'AGENTS.md'), 'EXTRA_ROOT_DOC\n')
+    writeFileSync(join(extra, '.pi', 'skills', 'x', 'SKILL.md'), '# Skill X\n')
+    writeFileSync(join(extra, '.agents', 'skills', 'y', 'SKILL.md'), '# Skill Y\n')
 
-  const fakePi = createMockPi(work, spawnsLog, sessionFile, sessionId)
+    const fakePi = createMockPi(work, spawnsLog, sessionFile, sessionId)
 
-  const prevPiCmd = process.env.PI_ACP_PI_COMMAND
-  const prevAgentDir = process.env.PI_CODING_AGENT_DIR
-  const prevSkipVer = process.env.PI_SKIP_VERSION_CHECK
-  process.env.PI_ACP_PI_COMMAND = fakePi
-  process.env.PI_CODING_AGENT_DIR = agentDir
-  process.env.PI_SKIP_VERSION_CHECK = '1'
+    const prevPiCmd = process.env.PI_ACP_PI_COMMAND
+    const prevAgentDir = process.env.PI_CODING_AGENT_DIR
+    const prevSkipVer = process.env.PI_SKIP_VERSION_CHECK
+    process.env.PI_ACP_PI_COMMAND = fakePi
+    process.env.PI_CODING_AGENT_DIR = agentDir
+    process.env.PI_SKIP_VERSION_CHECK = '1'
 
-  const conn = new FakeAgentSideConnection()
-  const agent = new PiAcpAgent(asAgentConn(conn))
+    const conn = new FakeAgentSideConnection()
+    const agent = new PiAcpAgent(asAgentConn(conn))
+    let secondAgent: PiAcpAgent | null = null
 
-  try {
+    t.after(() => {
+      agent.dispose()
+      secondAgent?.dispose()
+      if (prevPiCmd === undefined) delete process.env.PI_ACP_PI_COMMAND
+      else process.env.PI_ACP_PI_COMMAND = prevPiCmd
+      if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR
+      else process.env.PI_CODING_AGENT_DIR = prevAgentDir
+      if (prevSkipVer === undefined) delete process.env.PI_SKIP_VERSION_CHECK
+      else process.env.PI_SKIP_VERSION_CHECK = prevSkipVer
+      rmSync(work, { recursive: true, force: true })
+    })
     // 1. Initialize advertises sessionCapabilities.additionalDirectories: {}
     const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} } as any)
     assert.deepEqual(init.agentCapabilities?.sessionCapabilities?.additionalDirectories, {})
@@ -267,14 +283,25 @@ test('PiAcpAgent multi-root: capability, B1 no --skill, B2 alias preservation & 
     assert.ok(existsSync(sessionRootsFile))
     await agent.deleteSession({ sessionId } as any)
     assert.equal(existsSync(sessionRootsFile), false, 'B4: deleteSession must delete roots file')
-  } finally {
+
+    // 11. Cross-restart orphan cleanup: pending UUID roots file from newSession is tracked in SessionStore and removed on deleteSession by a fresh agent
+    const restartSessionFile = join(agentDir, 'sessions', '--real--', '0002_restart.jsonl')
+    mkdirSync(join(work, 'restart-bin'), { recursive: true })
+    process.env.PI_ACP_PI_COMMAND = createMockPi(
+      join(work, 'restart-bin'),
+      spawnsLog,
+      restartSessionFile,
+      'sess-restart-1'
+    )
+    const beforeCount = readSpawns(spawnsLog).length
+    await agent.newSession({ cwd: primary, additionalDirectories: [extra], mcpServers: [] } as any)
+    const restartSpawn = readSpawns(spawnsLog)[beforeCount]
+    const restartPromptPath = restartSpawn.args[restartSpawn.args.indexOf('--append-system-prompt') + 1]
+    assert.ok(existsSync(restartPromptPath))
     agent.dispose()
-    if (prevPiCmd === undefined) delete process.env.PI_ACP_PI_COMMAND
-    else process.env.PI_ACP_PI_COMMAND = prevPiCmd
-    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR
-    else process.env.PI_CODING_AGENT_DIR = prevAgentDir
-    if (prevSkipVer === undefined) delete process.env.PI_SKIP_VERSION_CHECK
-    else process.env.PI_SKIP_VERSION_CHECK = prevSkipVer
-    rmSync(work, { recursive: true, force: true })
+
+    secondAgent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+    await secondAgent.deleteSession({ sessionId: 'sess-restart-1' } as any)
+    assert.equal(existsSync(restartPromptPath), false, 'cross-restart deleteSession must remove pending roots file')
   }
-})
+)

@@ -71,6 +71,17 @@ function canonicalOrResolved(filePath: string): string {
   }
 }
 
+export function pathsReferToSameDirectory(a: string, b: string): boolean {
+  const resolvedA = resolvePath(a)
+  const resolvedB = resolvePath(b)
+  if (resolvedA === resolvedB) return true
+  try {
+    return realpathSync(resolvedA) === realpathSync(resolvedB)
+  } catch {
+    return false
+  }
+}
+
 function findContextFileInDir(dir: string): string | null {
   for (const filename of CONTEXT_FILE_CANDIDATES) {
     const filePath = join(dir, filename)
