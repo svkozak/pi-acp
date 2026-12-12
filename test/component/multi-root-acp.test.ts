@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve as resolvePath } from 'node:path'
 
@@ -145,7 +146,7 @@ test(
     const agent = new PiAcpAgent(asAgentConn(conn))
     let secondAgent: PiAcpAgent | null = null
 
-    t.after(() => {
+    t.after(async () => {
       agent.dispose()
       secondAgent?.dispose()
       if (prevPiCmd === undefined) delete process.env.PI_ACP_PI_COMMAND
@@ -154,7 +155,7 @@ test(
       else process.env.PI_CODING_AGENT_DIR = prevAgentDir
       if (prevSkipVer === undefined) delete process.env.PI_SKIP_VERSION_CHECK
       else process.env.PI_SKIP_VERSION_CHECK = prevSkipVer
-      rmSync(work, { recursive: true, force: true })
+      await rm(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
     })
     // 1. Initialize advertises sessionCapabilities.additionalDirectories: {}
     const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} } as any)
