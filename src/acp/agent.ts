@@ -1636,7 +1636,8 @@ function buildStartupInfo(opts: {
     if (!cleaned.length) return
 
     md.push(`## ${title}`)
-    for (const item of cleaned) md.push(`- ${item}`)
+    // Escape literal backslashes so Markdown preserves Windows path separators.
+    for (const item of cleaned) md.push(`- ${item.replaceAll('\\', '\\\\')}`)
     md.push('')
   }
 

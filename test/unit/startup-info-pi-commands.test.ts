@@ -61,6 +61,24 @@ test('PiAcpAgent: startup info lists the skills and prompts pi reports as loaded
   assert.deepEqual(section(info, 'Prompts'), ['- /review'])
 })
 
+for (const [path, item] of [
+  [
+    String.raw`C:\Users\Ada\.agents\skills\review\SKILL.md`,
+    String.raw`- C:\\Users\\Ada\\.agents\\skills\\review\\SKILL.md`
+  ],
+  [
+    String.raw`\\server\share\.pi\skills\review\SKILL.md`,
+    String.raw`- \\\\server\\share\\.pi\\skills\\review\\SKILL.md`
+  ]
+]) {
+  test(`PiAcpAgent: startup info preserves Windows path separators in ${path}`, async t => {
+    const info = await startupInfo(t, async () => ({
+      commands: [{ name: 'skill:review', source: 'skill', sourceInfo: { path } }]
+    }))
+    assert.deepEqual(section(info, 'Skills'), [item])
+  })
+}
+
 test('PiAcpAgent: startup info leaves out skills and prompts when pi cannot list its commands', async t => {
   const info = await startupInfo(t, async () => {
     throw new Error('get_commands failed')
