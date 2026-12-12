@@ -862,6 +862,7 @@ export class PiAcpSession {
       kind: 'execute',
       status: params.status,
       locations: params.locations,
+      rawInput: params.args,
       ...(params.includeTerminal ? { content: bashTerminalContent(params.toolCallId) } : {}),
       ...(params.includeTerminal ? { _meta: bashTerminalInfoMeta(params.toolCallId, this.cwd) } : {})
     })
