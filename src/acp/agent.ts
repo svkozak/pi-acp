@@ -28,6 +28,7 @@ import {
 import { getAuthMethods } from './auth.js'
 import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
+import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import {
@@ -160,7 +161,7 @@ export class PiAcpAgent implements ACPAgent {
   private lastSessionCwd: string | null = null
 
   // Whether the client advertised form elicitation at initialize.
-  private clientFormElicitation = false
+  private readonly clientFormElicitation: FormElicitationSupport = { enabled: false }
 
   constructor(conn: AgentSideConnection, _config?: unknown) {
     this.conn = conn
@@ -291,7 +292,7 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
-    this.clientFormElicitation = Boolean(params.clientCapabilities?.elicitation?.form)
+    this.clientFormElicitation.enabled = Boolean(params.clientCapabilities?.elicitation?.form)
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,

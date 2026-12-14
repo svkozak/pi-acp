@@ -11,14 +11,14 @@ export class FakeAgentSideConnection {
     outcome: { outcome: 'selected', optionId: 'allow' }
   }
 
-  readonly elicitationRequests: unknown[] = []
+  readonly elicitationRequests: CreateElicitationRequest[] = []
   /** What `unstable_createElicitation` resolves with; an Error is thrown instead. */
-  nextElicitationResponse: unknown | Error = { action: 'cancel' }
+  nextElicitationResponse: CreateElicitationResponse | Error = { action: 'cancel' }
 
   async unstable_createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
     this.elicitationRequests.push(params)
     if (this.nextElicitationResponse instanceof Error) throw this.nextElicitationResponse
-    return this.nextElicitationResponse as CreateElicitationResponse
+    return this.nextElicitationResponse
   }
 
   async sessionUpdate(msg: SessionUpdateMsg): Promise<void> {

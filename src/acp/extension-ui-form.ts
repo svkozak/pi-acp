@@ -1,5 +1,8 @@
 import type { CreateElicitationRequest } from '@agentclientprotocol/sdk'
 
+/** Whether the client renders form elicitation. Shared by all sessions, so one -32601 turns it off. */
+export type FormElicitationSupport = { enabled: boolean }
+
 export type FormMethod = 'select' | 'confirm' | 'input' | 'editor'
 
 export type ExtensionUiForm = {
@@ -50,7 +53,7 @@ export function buildExtensionUiForm(
         ...scope,
         message: formMessage(ev, 'Pi select'),
         requestedSchema: schema(
-          { [FIELD]: { type: 'string', oneOf: options.map(o => ({ const: o, title: o })) } },
+          { [FIELD]: { type: 'string', title: 'Choice', oneOf: options.map(o => ({ const: o, title: o })) } },
           true
         )
       },
@@ -66,10 +69,12 @@ export function buildExtensionUiForm(
       request: {
         ...scope,
         message: formMessage(ev, 'Pi confirm'),
-        requestedSchema: schema({ [FIELD]: { type: 'boolean' } }, true)
+        requestedSchema: schema({ [FIELD]: { type: 'boolean', title: 'Confirm', default: false } }, true)
       },
+      // A client may leave out a checkbox the user never ticked.
       answer: content => {
         const v = content?.[FIELD]
+        if (v === undefined || v === null) return { confirmed: false }
         return typeof v === 'boolean' ? { confirmed: v } : null
       }
     }
@@ -87,6 +92,7 @@ export function buildExtensionUiForm(
           {
             [FIELD]: {
               type: 'string',
+              title: 'Answer',
               ...(placeholder ? { description: placeholder } : {}),
               ...(prefill !== null ? { default: prefill } : {})
             }
