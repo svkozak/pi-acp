@@ -56,9 +56,9 @@ import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
 import { join, dirname } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
-import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
+import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
 
 type AdvertisedModel = {
   modelId: string
@@ -328,6 +328,14 @@ export class PiAcpAgent implements ACPAgent {
     this.lastSessionCwd = params.cwd
 
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
+    const quietStartup = getQuietStartup(params.cwd)
+    const checkForUpdates = isUpdateCheckEnabled()
+    // Skip `pi --version` when nothing will show it. The probes run while pi starts up.
+    const piVersionPromise =
+      !quietStartup || checkForUpdates ? getInstalledPiVersion(params.cwd) : Promise.resolve(null)
+    const updateNoticePromise = piVersionPromise.then(version =>
+      checkForUpdates && version ? buildUpdateNotice(version) : null
+    )
 
     // Pi doesn't support mcpServers, but we accept and store.
     const session = await this.sessions.create({
@@ -409,11 +417,8 @@ export class PiAcpAgent implements ACPAgent {
     const { configOptions, models, modes } = configuration
     const piCommands = await piCommandsPromise
 
-    const quietStartup = getQuietStartup(params.cwd)
-    const checkForUpdates = isUpdateCheckEnabled()
-    // Each probe blocks session/new, so skip `pi --version` when nothing will show it.
-    const piVersion = !quietStartup || checkForUpdates ? getInstalledPiVersion() : null
-    const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
+    const piVersion = await piVersionPromise
+    const updateNotice = await updateNoticePromise
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
     // the "New version available" notice (if any) since it's high-signal and actionable.
@@ -1579,34 +1584,66 @@ export function isUpdateCheckEnabled(env: NodeJS.ProcessEnv = process.env): bool
   return !['1', 'true', 'yes'].includes(env.PI_OFFLINE?.toLowerCase() ?? '')
 }
 
-/** Version of the pi that sessions run (honoring PI_ACP_PI_COMMAND), or null if it can't be read. */
-function getInstalledPiVersion(): string | null {
-  const cmd = getPiCommand(process.env.PI_ACP_PI_COMMAND)
-  // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
-  const run = shouldUseShellForPiCommand(cmd) ? crossSpawn.sync : spawnSync
-  try {
-    const res = run(cmd, ['--version'], { encoding: 'utf-8', timeout: PI_VERSION_TIMEOUT_MS })
-    if (res.status !== 0) return null
-    const version = (String(res.stdout ?? '').trim() || String(res.stderr ?? '').trim()).replace(/^v/i, '')
-    return version || null
-  } catch {
-    return null
-  }
+/**
+ * Run a short command without blocking the event loop, which other sessions share.
+ * Resolves with its output once it exits successfully, or null if it fails or times out.
+ */
+function runProbe(
+  cmd: string,
+  args: string[],
+  opts: { cwd?: string; timeoutMs: number }
+): Promise<{ stdout: string; stderr: string } | null> {
+  return new Promise(resolve => {
+    // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
+    const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
+    let child: ChildProcess
+    try {
+      child = start(cmd, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    } catch {
+      resolve(null)
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.setEncoding('utf-8').on('data', (chunk: string) => (stdout += chunk))
+    child.stderr?.setEncoding('utf-8').on('data', (chunk: string) => (stderr += chunk))
+    // Resolve on the timer rather than waiting for 'close': a killed cmd launcher can leave its
+    // child holding the pipes open.
+    const timer = setTimeout(() => {
+      child.kill()
+      resolve(null)
+    }, opts.timeoutMs)
+    child.on('error', () => {
+      clearTimeout(timer)
+      resolve(null)
+    })
+    child.on('close', code => {
+      clearTimeout(timer)
+      resolve(code === 0 ? { stdout, stderr } : null)
+    })
+  })
 }
 
-function buildUpdateNotice(installed: string): string | null {
+/** Version of the pi that sessions run (honoring PI_ACP_PI_COMMAND), or null if it can't be read. */
+async function getInstalledPiVersion(cwd: string): Promise<string | null> {
+  const cmd = resolvePiCommand(getPiCommand(process.env.PI_ACP_PI_COMMAND))
+  if (!cmd) return null
+  const res = await runProbe(cmd, ['--version'], { cwd, timeoutMs: PI_VERSION_TIMEOUT_MS })
+  if (!res) return null
+  const version = (res.stdout.trim() || res.stderr.trim()).replace(/^v/i, '')
+  return version || null
+}
+
+async function buildUpdateNotice(installed: string): Promise<string | null> {
   // Best-effort update check against npm registry.
   // Important: keep it fast to not slow down session/new.
   try {
     if (!isSemver(installed)) return null
 
-    const latestRes = spawnSync('npm', ['view', '@earendil-works/pi-coding-agent', 'version'], {
-      encoding: 'utf-8',
-      timeout: 800
+    const latestRes = await runProbe('npm', ['view', '@earendil-works/pi-coding-agent', 'version'], {
+      timeoutMs: 800
     })
-    const latest = String(latestRes.stdout ?? '')
-      .trim()
-      .replace(/^v/i, '')
+    const latest = (latestRes?.stdout ?? '').trim().replace(/^v/i, '')
 
     if (!latest || !isSemver(latest)) return null
     if (compareSemver(latest, installed) <= 0) return null
