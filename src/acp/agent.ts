@@ -25,13 +25,15 @@ import {
   type SetSessionModeRequest,
   type SetSessionModeResponse,
   type DeleteSessionRequest,
-  type DeleteSessionResponse
+  type DeleteSessionResponse,
+  type ForkSessionRequest,
+  type ForkSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
 import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
-import { PiRpcProcess } from '../pi-rpc/process.js'
+import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
@@ -150,9 +152,11 @@ export class PiAcpAgent implements ACPAgent {
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
+  private readonly freshForks = new Set<string>()
 
   dispose(): void {
     this.sessions.disposeAll()
+    this.freshForks.clear()
   }
 
   // Remember recent session cwd and use it as the default filter.
@@ -319,6 +323,7 @@ export class PiAcpAgent implements ACPAgent {
           list: {},
           close: {},
           delete: {},
+          fork: {},
           // Reopens a session like `session/load`, but without replaying its history.
           resume: {}
         }
@@ -556,6 +561,7 @@ export class PiAcpAgent implements ACPAgent {
 
   private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
     const session = await this.restoreSession(params.sessionId)
+    this.freshForks.delete(params.sessionId)
 
     const { message, images } = promptToPiMessage(params.prompt)
 
@@ -998,6 +1004,7 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    this.freshForks.delete(params.sessionId)
     this.sessions.close(params.sessionId)
     return {}
   }
@@ -1057,11 +1064,14 @@ export class PiAcpAgent implements ACPAgent {
     // options; let it finish so this request's apply.
     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
 
-    // Resuming a session whose pi is still running reattaches to it, keeping any turn in progress.
+    // Resuming a session whose pi is still running reattaches to it, keeping any turn in progress,
+    // and so does the first load of a just-forked session, whose pi already runs on the new file.
     // Otherwise tear down the existing pi subprocess so we can start fresh and re-advertise
     // commands reliably. (Some clients may call session/load when restoring from history.)
+    const freshFork = this.freshForks.delete(params.sessionId)
     const live = this.sessions.maybeGet(params.sessionId)
-    const reattach = !opts.replayHistory && live !== undefined && !live.isClosed && live.cwd === params.cwd
+    const reattach =
+      (!opts.replayHistory || freshFork) && live !== undefined && !live.isClosed && live.cwd === params.cwd
     if (!reattach) this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
@@ -1241,8 +1251,98 @@ export class PiAcpAgent implements ACPAgent {
     return response
   }
 
+  async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+    if (!isAbsolute(params.cwd)) {
+      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
+    }
+    const source = this.findStoredSession(params.sessionId)
+    if (!source) throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
+    const sourceDir = realpathOrNull(source.cwd)
+    if (!sourceDir || sourceDir !== realpathOrNull(params.cwd)) {
+      throw RequestError.invalidParams('A session can only be forked within its own project directory')
+    }
+    // pi writes a session's file with its first reply.
+    if (!existsSync(source.sessionFile)) {
+      throw RequestError.invalidParams('This session has nothing to fork yet; send a prompt first')
+    }
+
+    // pi copies the file itself before it loads extensions, so the source session is
+    // never opened by a second process. The new process then serves the fork.
+    const before = readFileSync(source.sessionFile)
+    const forkId = crypto.randomUUID()
+    let proc: PiRpcProcess | null = null
+    let forkFile: string | null = null
+    try {
+      proc = await PiRpcProcess.spawn({
+        cwd: params.cwd,
+        fork: { sessionPath: source.sessionFile, sessionId: forkId },
+        piCommand: process.env.PI_ACP_PI_COMMAND
+      })
+      const state = (await proc.getState()) as { sessionId?: unknown; sessionFile?: unknown } | null
+      forkFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
+      if (state?.sessionId !== forkId || !forkFile || forkFile === source.sessionFile) {
+        throw new Error('pi did not create the forked session')
+      }
+      const availableModels = (await proc.getAvailableModels()) as { models?: unknown } | null
+      // As in session/new, pi without models is effectively unauthenticated.
+      if (!Array.isArray(availableModels?.models) || availableModels.models.length === 0) {
+        throw RequestError.authRequired(
+          { authMethods: getAuthMethods() },
+          'Configure an API key or log in with an OAuth provider.'
+        )
+      }
+      const configuration = await getSessionConfiguration(proc, { state, availableModels })
+      if (!readFileSync(source.sessionFile).equals(before)) {
+        throw new Error('The session changed while it was being forked; try again once it is idle')
+      }
+
+      // The fork is registered under the client's cwd so its first session/load reattaches.
+      this.store.upsert({ sessionId: forkId, cwd: params.cwd, sessionFile: forkFile })
+      const session = this.sessions.getOrCreate(forkId, {
+        cwd: params.cwd,
+        mcpServers: params.mcpServers ?? [],
+        conn: this.conn,
+        proc,
+        formElicitation: this.clientFormElicitation
+      })
+      this.freshForks.add(forkId)
+      this.lastSessionCwd = params.cwd
+
+      // As for session/new, the client knows the session once the response is sent. A client that
+      // loads the fork next gets its history then; one that prompts right away still sees output.
+      const enableSkillCommands = getEnableSkillCommands(params.cwd)
+      setTimeout(() => {
+        session.announce()
+        void (async () => {
+          await session.publishContextUsage()
+          await this.publishAvailableCommands(forkId, await listPiCommands(session.proc), enableSkillCommands)
+        })()
+      }, 0)
+      return { sessionId: forkId, ...configuration }
+    } catch (e: unknown) {
+      proc?.dispose()
+      // pi may have written the fork before the step that failed reported its file.
+      const written = forkFile ?? findPiSession(forkId)?.sessionFile
+      if (written && written !== source.sessionFile) {
+        try {
+          unlinkSync(written)
+        } catch {
+          // the fork may not have been written yet
+        }
+      }
+      this.store.delete(forkId)
+      if (e instanceof RequestError) throw e
+      const authRequired = maybeAuthRequiredError(e)
+      if (authRequired) throw authRequired
+      const message = e instanceof Error ? e.message : String(e)
+      if (e instanceof PiRpcSpawnError) throw RequestError.internalError({ code: e.code }, message)
+      throw RequestError.internalError({}, message)
+    }
+  }
+
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+    this.freshForks.delete(params.sessionId)
     this.sessions.close(params.sessionId)
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
@@ -1346,6 +1446,14 @@ async function getThinkingState(
       name: `Thinking: ${id}`,
       description: null
     }))
+  }
+}
+
+function realpathOrNull(path: string): string | null {
+  try {
+    return realpathSync(path)
+  } catch {
+    return null
   }
 }
 
