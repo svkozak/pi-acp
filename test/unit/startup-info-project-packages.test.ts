@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
+import { renderMarkdownEscapes } from '../helpers/markdown.js'
 
 class FakeSessions {
   constructor(private readonly session: any) {}
@@ -62,9 +63,9 @@ test('PiAcpAgent: startup info includes project-level packages from .pi/settings
     ;(agent as any).sessions = new FakeSessions(session) as any
 
     const res = await agent.newSession({ cwd: projectDir, mcpServers: [] } as any)
-    const startupInfo: string = res?._meta?.piAcp?.startupInfo ?? ''
+    const startupInfo = renderMarkdownEscapes(res?._meta?.piAcp?.startupInfo ?? '')
 
-    assert.ok(startupInfo.includes('npm:global-ext'), 'should include global package')
+    assert.ok(startupInfo.includes('- npm:global-ext\n  - index.ts'), 'should include global package')
     assert.ok(startupInfo.includes('/path/to/local-extension'), 'should include project package')
   } finally {
     ;(globalThis as any).setTimeout = realSetTimeout

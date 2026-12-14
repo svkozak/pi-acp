@@ -5,13 +5,14 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { renderMarkdownEscapes } from '../helpers/markdown.js'
 
 function resourceFixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-agent-dir-'))
   const home = join(root, 'home')
   const defaultAgent = join(home, '.pi', 'agent')
   const customAgent = join(root, 'custom-agent')
-  const project = join(root, 'project')
+  const project = join(root, '.project')
   const previousEnv = {
     HOME: process.env.HOME,
     USERPROFILE: process.env.USERPROFILE,
@@ -26,6 +27,7 @@ function resourceFixture(t: TestContext) {
     rmSync(root, { recursive: true, force: true })
   })
   const files = [
+    [join(project, 'AGENTS.md'), ''],
     [join(defaultAgent, 'extensions', 'default-extension.ts'), ''],
     [join(customAgent, 'extensions', 'custom-extension.js'), '']
   ]
@@ -71,14 +73,22 @@ for (const custom of [false, true]) {
     const startupInfo = response._meta.piAcp.startupInfo
     assert.ok(startupInfo)
     assert.equal(emittedStartupInfo, startupInfo)
+    const startupLine = (...parts: string[]) => `- ${join(...parts)}`
+    const context = startupInfo.split('## Context\n')[1]?.split('\n## ')[0]?.split('\n')[0]
+    assert.equal(context && renderMarkdownEscapes(context), startupLine(project, 'AGENTS.md'))
     const content = startupInfo.split('## Extensions\n')[1]?.split('\n## ')[0]
     assert.ok(content)
     const items = content
       .split('\n')
       .filter(line => line.startsWith('- '))
+      .map(renderMarkdownEscapes)
       .sort()
     assert.deepEqual(items, [
-      `- ${join(custom ? customAgent : defaultAgent, 'extensions', custom ? 'custom-extension.js' : 'default-extension.ts')}`
+      startupLine(
+        custom ? customAgent : defaultAgent,
+        'extensions',
+        custom ? 'custom-extension.js' : 'default-extension.ts'
+      )
     ])
   })
 }

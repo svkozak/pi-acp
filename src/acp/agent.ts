@@ -1617,6 +1617,14 @@ function buildUpdateNotice(installed: string): string | null {
   }
 }
 
+type StartupItem = { text: string; children?: string[] }
+
+// Paths and package names can contain any character, so escape every ASCII punctuation character
+// (CommonMark allows a backslash escape for all of them) to keep them from rendering as Markdown.
+function escapeMarkdownText(text: string): string {
+  return text.replace(/[!-/:-@[-`{-~]/g, '\\$&')
+}
+
 function buildStartupInfo(opts: {
   cwd: string
   piCommands: PiCommand[] | null
@@ -1631,12 +1639,18 @@ function buildStartupInfo(opts: {
     md.push('')
   }
 
-  const addSection = (title: string, items: string[]) => {
-    const cleaned = items.map(s => s.trim()).filter(Boolean)
+  const addSection = (title: string, items: Array<string | StartupItem>) => {
+    const cleaned = items
+      .map(item => (typeof item === 'string' ? { text: item } : item))
+      .map(item => ({ ...item, text: item.text.trim() }))
+      .filter(item => item.text)
     if (!cleaned.length) return
 
     md.push(`## ${title}`)
-    for (const item of cleaned) md.push(`- ${item}`)
+    for (const item of cleaned) {
+      md.push(`- ${escapeMarkdownText(item.text)}`)
+      for (const child of item.children ?? []) md.push(`  - ${escapeMarkdownText(child)}`)
+    }
     md.push('')
   }
 
@@ -1659,7 +1673,7 @@ function buildStartupInfo(opts: {
   )
 
   // Extensions
-  const extItems: string[] = []
+  const extItems: Array<string | StartupItem> = []
   const extDir = join(getAgentDir(), 'extensions')
   try {
     const exts = readdirSync(extDir).filter(f => f.endsWith('.ts') || f.endsWith('.js'))
@@ -1677,7 +1691,7 @@ function buildStartupInfo(opts: {
       for (const pkg of pkgs) {
         const s = String(pkg)
         if (s.startsWith('npm:')) {
-          extItems.push(`${s}\n  - index.ts`)
+          extItems.push({ text: s, children: ['index.ts'] })
         } else {
           extItems.push(s)
         }
