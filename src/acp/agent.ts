@@ -1057,10 +1057,16 @@ export class PiAcpAgent implements ACPAgent {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
 
-    // If the client is re-loading a session that is already active, tear down the existing
-    // pi subprocess so we can start fresh and re-advertise commands reliably.
-    // (Some clients may call session/load when restoring from history.)
-    this.sessions.close(params.sessionId)
+    // A restore already under way (e.g. after pi crashed) was started with another request's
+    // options; let it finish so this request's apply.
+    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+
+    // Resuming a session whose pi is still running reattaches to it, keeping any turn in progress.
+    // Otherwise tear down the existing pi subprocess so we can start fresh and re-advertise
+    // commands reliably. (Some clients may call session/load when restoring from history.)
+    const live = this.sessions.maybeGet(params.sessionId)
+    const reattach = !opts.replayHistory && live !== undefined && !live.isClosed && live.cwd === params.cwd
+    if (!reattach) this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
 
@@ -1070,23 +1076,26 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
-    const session = await this.restoreSession(params.sessionId, {
-      cwd: params.cwd,
-      mcpServers: params.mcpServers,
-      announce: false
-    })
+    const session =
+      reattach && live
+        ? live
+        : await this.restoreSession(params.sessionId, {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers,
+            announce: false
+          })
     const proc = session.proc
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       configuration = await getSessionConfiguration(proc)
     } catch (err) {
-      this.closeIfCurrent(session)
+      if (!reattach) this.closeIfCurrent(session)
       throw err
     }
     const { configOptions, models, modes } = configuration
 
-    // Replay full conversation history. A session left unannounced would never show output, so a
-    // failure here closes it.
+    // Replay full conversation history (session/load only). A session left unannounced would never
+    // show output, so a failure here closes it.
     try {
       this.store.upsert({
         sessionId: params.sessionId,
