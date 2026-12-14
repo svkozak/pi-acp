@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import crossSpawn from 'cross-spawn'
-import { getPiCommand, shouldUseShellForPiCommand } from './command.js'
+import { getPiCommand, piNotFoundMessage, resolvePiCommand, shouldUseShellForPiCommand } from './command.js'
 
 export class PiRpcSpawnError extends Error {
   /** Underlying spawn error code, e.g. ENOENT, EACCES */
@@ -251,7 +251,9 @@ export class PiRpcProcess {
 
   static async spawn(params: SpawnParams): Promise<PiRpcProcess> {
     // On Windows, npm commonly creates pi.cmd / pi.bat launcher scripts.
-    const cmd = getPiCommand(params.piCommand)
+    const requested = getPiCommand(params.piCommand)
+    const cmd = resolvePiCommand(requested)
+    if (!cmd) throw new PiRpcSpawnError(piNotFoundMessage(requested), { code: 'ENOENT' })
 
     // Speed/robustness for ACP:
     // - themes are irrelevant in rpc mode and can be noisy/slow to load.
@@ -291,10 +293,7 @@ export class PiRpcProcess {
     } catch (e: any) {
       const code = typeof e?.code === 'string' ? e.code : undefined
       if (code === 'ENOENT') {
-        throw new PiRpcSpawnError(
-          `Could not start pi: executable not found (command: ${cmd}). Pi needs to be installed before it can run in ACP clients. Install it via \`npm install -g @earendil-works/pi-coding-agent\` or ensure \`pi\` is on your PATH. Then try again.`,
-          { code, cause: e }
-        )
+        throw new PiRpcSpawnError(piNotFoundMessage(cmd), { code, cause: e })
       }
 
       if (code === 'EACCES') {

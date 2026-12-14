@@ -58,7 +58,7 @@ import type { AvailableCommand } from '@agentclientprotocol/sdk'
 import { join, dirname } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
-import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
+import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
 
 type AdvertisedModel = {
   modelId: string
@@ -1581,7 +1581,8 @@ export function isUpdateCheckEnabled(env: NodeJS.ProcessEnv = process.env): bool
 
 /** Version of the pi that sessions run (honoring PI_ACP_PI_COMMAND), or null if it can't be read. */
 function getInstalledPiVersion(cwd: string): string | null {
-  const cmd = getPiCommand(process.env.PI_ACP_PI_COMMAND)
+  const cmd = resolvePiCommand(getPiCommand(process.env.PI_ACP_PI_COMMAND))
+  if (!cmd) return null
   // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
   const run = shouldUseShellForPiCommand(cmd) ? crossSpawn.sync : spawnSync
   try {
