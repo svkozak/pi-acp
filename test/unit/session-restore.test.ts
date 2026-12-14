@@ -34,14 +34,12 @@ test('PiAcpAgent: prompt auto-restores a missing session from SessionStore', asy
     sessionId,
     cwd: params.cwd,
     proc: params.proc,
+    announce() {},
     async prompt(message: string, images: unknown[]) {
       promptCalls.push({ message, images })
       return 'end_turn'
     },
-    async cancel() {},
-    wasCancelRequested() {
-      return false
-    }
+    async cancel() {}
   }))
 
   const originalSpawn = PiRpcProcess.spawn
@@ -130,6 +128,7 @@ test('PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery 
     sessionId,
     cwd: params.cwd,
     proc: params.proc,
+    announce() {},
     async publishContextUsage() {
       // Context usage publishing is covered in test/unit/context-usage.test.ts.
     }

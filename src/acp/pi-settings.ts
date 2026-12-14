@@ -36,8 +36,21 @@ function getMergedSettings(cwd: string): Record<string, unknown> {
   return deepMerge(global, project)
 }
 
+/**
+ * Expand a leading `~` the way pi does. Clients such as Zed pass env values without shell expansion,
+ * so `PI_CODING_AGENT_DIR=~/.pi-work` reaches us verbatim.
+ */
+export function expandHome(path: string): string {
+  if (path === '~') return homedir()
+  if (path.startsWith('~/') || (process.platform === 'win32' && path.startsWith('~\\'))) {
+    return join(homedir(), path.slice(2))
+  }
+  return path
+}
+
 export function getAgentDir(): string {
-  return process.env.PI_CODING_AGENT_DIR ? resolve(process.env.PI_CODING_AGENT_DIR) : join(homedir(), '.pi', 'agent')
+  const dir = process.env.PI_CODING_AGENT_DIR
+  return dir ? resolve(expandHome(dir)) : join(homedir(), '.pi', 'agent')
 }
 
 /**
