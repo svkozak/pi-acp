@@ -39,6 +39,8 @@ type SessionCreateParams = {
   mcpServers: McpServer[]
   conn: AgentSideConnection
   piCommand?: string
+  /** The client advertised `clientCapabilities.session.compaction`. */
+  compactionUpdates?: boolean
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
@@ -241,11 +243,11 @@ export class SessionManager {
    * Dispose a session's underlying pi process and remove it from the manager.
    * Used when clients explicitly reload a session and we want a fresh pi subprocess.
    */
-  close(sessionId: string): void {
+  close(sessionId: string): Promise<void> {
     const s = this.sessions.get(sessionId)
-    if (!s) return
-    s.dispose()
+    if (!s) return Promise.resolve()
     this.sessions.delete(sessionId)
+    return s.dispose()
   }
 
   async create(params: SessionCreateParams): Promise<PiAcpSession> {
@@ -285,7 +287,8 @@ export class SessionManager {
       proc,
       conn: params.conn,
       autoTitle: true,
-      announced: false
+      announced: false,
+      compactionUpdates: params.compactionUpdates
     })
 
     this.sessions.set(sessionId, session)
@@ -316,7 +319,8 @@ export class SessionManager {
       proc: params.proc,
       conn: params.conn,
       autoTitle: false,
-      announced: false
+      announced: false,
+      compactionUpdates: params.compactionUpdates
     })
 
     this.sessions.set(sessionId, session)
@@ -400,6 +404,7 @@ export class PiAcpSession {
   private static readonly deltaFlushMinMs = 100
   private static readonly deltaFlushMaxMs = 250
   private static readonly deltaFlushMaxChars = 16 * 1024
+  private static readonly closeFlushMaxMs = 500
 
   private lastUsageUpdate: string | null = null
   private usageRequestsRunning = false
@@ -419,6 +424,14 @@ export class PiAcpSession {
   private heldAnswerSince = 0
   private answerHoldTimer: NodeJS.Timeout | null = null
 
+  private readonly compactionUpdates: boolean
+  private openCompactionId: string | null = null
+  // pi 1.10 reports a failed retry after a completed overflow compaction as a lone compaction_end.
+  private overflowRetryPending = false
+  // After a close only queued compaction updates are still delivered, and only until the wait ends.
+  private queuedCompactionUpdates = 0
+  private closeFlushExpired = false
+
   constructor(opts: {
     sessionId: string
     cwd: string
@@ -428,28 +441,36 @@ export class PiAcpSession {
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean
+    compactionUpdates?: boolean
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
     this.mcpServers = opts.mcpServers
     this.proc = opts.proc
     this.conn = opts.conn
+    this.compactionUpdates = opts.compactionUpdates ?? false
     this.initialTitlePending = opts.autoTitle ?? false
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
-    this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
+    this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error, true)) ?? (() => {})
   }
 
-  dispose(): void {
-    if (this.disposed) return
+  /** Resolves once a compaction cut short by the close is reported cancelled, or after a short wait. */
+  dispose(): Promise<void> {
+    if (this.disposed) return Promise.resolve()
+    if (this.openCompactionId) this.endCompaction('cancelled')
     this.disposed = true
     this.cancelRequested = true
     this.unsubscribeEvents()
     this.unsubscribeExit()
     this.settleTurns()
     this.proc.dispose?.()
+    if (!this.queuedCompactionUpdates) return Promise.resolve()
+    return waitAtMost(this.lastEmit, PiAcpSession.closeFlushMaxMs).then(() => {
+      this.closeFlushExpired = true
+    })
   }
 
   private settleTurns(error?: Error): void {
@@ -465,11 +486,37 @@ export class PiAcpSession {
     }
   }
 
-  private fail(error: Error): void {
+  private fail(error: Error, exited = false): void {
     if (this.disposed || this.terminalError) return
     this.failUnfinishedToolCalls()
+    // pi's exit error carries its last stderr lines, which a compaction may fill with private context.
+    if (exited && this.openCompactionId) error = new Error('The pi process exited during compaction.')
+    if (this.openCompactionId) this.endCompaction('failed', 'The pi process exited during compaction.')
     this.terminalError = toPromptError(error)
     this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
+  }
+
+  /** Opens the ACP compaction entry for the running pi compaction; pi's events carry no id. */
+  private startCompaction(): string | null {
+    if (this.terminalError) return null
+    if (!this.openCompactionId) {
+      this.openCompactionId = crypto.randomUUID()
+      this.emit({ sessionUpdate: 'compaction_update', compactionId: this.openCompactionId, status: 'in_progress' })
+    }
+    return this.openCompactionId
+  }
+
+  /** `error` must be fixed text: provider errors and pi's stderr can hold private data, so they stay on the prompt error. */
+  private endCompaction(status: 'completed' | 'failed' | 'cancelled', error = 'Compaction failed.'): void {
+    const compactionId = this.startCompaction()
+    if (!compactionId) return
+    this.openCompactionId = null
+    this.emit({
+      sessionUpdate: 'compaction_update',
+      compactionId,
+      status,
+      ...(status === 'failed' ? { error } : {})
+    })
   }
 
   setStartupInfo(text: string) {
@@ -665,9 +712,11 @@ export class PiAcpSession {
     }
     // Serialize update delivery.
     this.emitQueueDepth += 1
+    const compaction = update.sessionUpdate === 'compaction_update'
+    if (compaction) this.queuedCompactionUpdates += 1
     this.lastEmit = this.lastEmit
       .then(async () => {
-        if (this.disposed) return
+        if (this.disposed && !(compaction && !this.closeFlushExpired)) return
         const startedAt = Date.now()
         await this.conn.sessionUpdate({
           sessionId: this.sessionId,
@@ -683,6 +732,7 @@ export class PiAcpSession {
       })
       .finally(() => {
         this.emitQueueDepth = Math.max(0, this.emitQueueDepth - 1)
+        if (compaction) this.queuedCompactionUpdates -= 1
       })
   }
 
@@ -1350,6 +1400,11 @@ export class PiAcpSession {
       case 'compaction_start':
       case 'auto_compaction_start': {
         if (ev.reason === 'manual') break
+        this.overflowRetryPending = false
+        if (this.compactionUpdates) {
+          this.startCompaction()
+          break
+        }
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: {
@@ -1364,12 +1419,25 @@ export class PiAcpSession {
       case 'auto_compaction_end': {
         this.usageVersion++
         if (ev.reason === 'manual') break
+        const retryFailed =
+          this.overflowRetryPending && !this.openCompactionId && ev.reason === 'overflow' && ev.willRetry === false
+        this.overflowRetryPending = false
         if (ev.aborted === true) {
           if (this.pendingTurn) this.pendingTurn.error = toPromptError('Compaction was cancelled.')
+          if (this.compactionUpdates) this.endCompaction('cancelled')
           break
         }
         if (typeof ev.errorMessage === 'string' || ev.result === null) {
           if (this.pendingTurn) this.pendingTurn.error = toPromptError(ev.errorMessage)
+          if (this.compactionUpdates && !retryFailed) this.endCompaction('failed')
+          break
+        }
+        if (this.compactionUpdates) {
+          // The summary is the model's private context, so it is not sent.
+          if (ev.result) {
+            this.endCompaction('completed')
+            this.overflowRetryPending = ev.reason === 'overflow' && ev.willRetry === true
+          } else this.endCompaction('failed')
           break
         }
         if (!ev.result) break
@@ -1406,6 +1474,7 @@ export class PiAcpSession {
       }
 
       case 'agent_settled': {
+        this.overflowRetryPending = false
         this.failUnfinishedToolCalls()
         if (this.untrackedRun) {
           this.untrackedRun = false

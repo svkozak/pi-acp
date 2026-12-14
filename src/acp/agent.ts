@@ -159,6 +159,9 @@ export class PiAcpAgent implements ACPAgent {
   // Remember recent session cwd and use it as the default filter.
   private lastSessionCwd: string | null = null
 
+  // `{}` advertises the whole compaction contract; omitted or null means plain text.
+  private compactionUpdates = false
+
   constructor(conn: AgentSideConnection, _config?: unknown) {
     this.conn = conn
     void _config
@@ -262,7 +265,8 @@ export class PiAcpAgent implements ACPAgent {
         cwd,
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
-        proc
+        proc,
+        compactionUpdates: this.compactionUpdates
       })
       if (opts?.announce !== false) session.announce()
 
@@ -287,6 +291,7 @@ export class PiAcpAgent implements ACPAgent {
     // We currently only support ACP protocol version 1.
     const supportedVersion = 1
     const requested = params.protocolVersion
+    this.compactionUpdates = params.clientCapabilities?.session?.compaction != null
 
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
@@ -334,7 +339,8 @@ export class PiAcpAgent implements ACPAgent {
       cwd: params.cwd,
       mcpServers: params.mcpServers,
       conn: this.conn,
-      piCommand: process.env.PI_ACP_PI_COMMAND
+      piCommand: process.env.PI_ACP_PI_COMMAND,
+      compactionUpdates: this.compactionUpdates
     })
 
     // Fetch state + models once (parallel) to reduce startup latency.
@@ -986,7 +992,7 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-    this.sessions.close(params.sessionId)
+    await this.sessions.close(params.sessionId)
     return {}
   }
 
@@ -1033,7 +1039,7 @@ export class PiAcpAgent implements ACPAgent {
     // If the client is re-loading a session that is already active, tear down the existing
     // pi subprocess so we can start fresh and re-advertise commands reliably.
     // (Some clients may call session/load when restoring from history.)
-    this.sessions.close(params.sessionId)
+    await this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
 
