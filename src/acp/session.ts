@@ -39,6 +39,8 @@ type SessionCreateParams = {
   mcpServers: McpServer[]
   conn: AgentSideConnection
   piCommand?: string
+  /** The client advertised `clientCapabilities.session.compaction`. */
+  compactionUpdates?: boolean
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
@@ -285,7 +287,8 @@ export class SessionManager {
       proc,
       conn: params.conn,
       autoTitle: true,
-      announced: false
+      announced: false,
+      compactionUpdates: params.compactionUpdates
     })
 
     this.sessions.set(sessionId, session)
@@ -316,7 +319,8 @@ export class SessionManager {
       proc: params.proc,
       conn: params.conn,
       autoTitle: false,
-      announced: false
+      announced: false,
+      compactionUpdates: params.compactionUpdates
     })
 
     this.sessions.set(sessionId, session)
@@ -419,6 +423,9 @@ export class PiAcpSession {
   private heldAnswerSince = 0
   private answerHoldTimer: NodeJS.Timeout | null = null
 
+  private readonly compactionUpdates: boolean
+  private openCompactionId: string | null = null
+
   constructor(opts: {
     sessionId: string
     cwd: string
@@ -428,12 +435,14 @@ export class PiAcpSession {
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean
+    compactionUpdates?: boolean
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
     this.mcpServers = opts.mcpServers
     this.proc = opts.proc
     this.conn = opts.conn
+    this.compactionUpdates = opts.compactionUpdates ?? false
     this.initialTitlePending = opts.autoTitle ?? false
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
@@ -468,8 +477,31 @@ export class PiAcpSession {
   private fail(error: Error): void {
     if (this.disposed || this.terminalError) return
     this.failUnfinishedToolCalls()
+    if (this.openCompactionId) this.endCompaction('failed', error.message)
     this.terminalError = toPromptError(error)
     this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
+  }
+
+  /** Opens the ACP compaction entry for the running pi compaction; pi's events carry no id. */
+  private startCompaction(): string | null {
+    if (this.terminalError) return null
+    if (!this.openCompactionId) {
+      this.openCompactionId = crypto.randomUUID()
+      this.emit({ sessionUpdate: 'compaction_update', compactionId: this.openCompactionId, status: 'in_progress' })
+    }
+    return this.openCompactionId
+  }
+
+  private endCompaction(status: 'completed' | 'failed' | 'cancelled', error?: string): void {
+    const compactionId = this.startCompaction()
+    if (!compactionId) return
+    this.openCompactionId = null
+    this.emit({
+      sessionUpdate: 'compaction_update',
+      compactionId,
+      status,
+      ...(status === 'failed' ? { error: error || 'Compaction failed.' } : {})
+    })
   }
 
   setStartupInfo(text: string) {
@@ -1350,6 +1382,10 @@ export class PiAcpSession {
       case 'compaction_start':
       case 'auto_compaction_start': {
         if (ev.reason === 'manual') break
+        if (this.compactionUpdates) {
+          this.startCompaction()
+          break
+        }
         this.emit({
           sessionUpdate: 'agent_message_chunk',
           content: {
@@ -1366,10 +1402,20 @@ export class PiAcpSession {
         if (ev.reason === 'manual') break
         if (ev.aborted === true) {
           if (this.pendingTurn) this.pendingTurn.error = toPromptError('Compaction was cancelled.')
+          if (this.compactionUpdates) this.endCompaction('cancelled')
           break
         }
         if (typeof ev.errorMessage === 'string' || ev.result === null) {
           if (this.pendingTurn) this.pendingTurn.error = toPromptError(ev.errorMessage)
+          if (this.compactionUpdates) {
+            this.endCompaction('failed', typeof ev.errorMessage === 'string' ? ev.errorMessage : undefined)
+          }
+          break
+        }
+        if (this.compactionUpdates) {
+          // The summary is the model's private context, so it is not sent.
+          if (ev.result) this.endCompaction('completed')
+          else this.endCompaction('failed')
           break
         }
         if (!ev.result) break
