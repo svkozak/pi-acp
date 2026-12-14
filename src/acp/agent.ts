@@ -33,11 +33,7 @@ import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import {
-  displayedCustomMessageText,
-  normalizePiAssistantText,
-  normalizePiMessageText
-} from './translate/pi-messages.js'
+import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
@@ -1140,14 +1136,10 @@ export class PiAcpAgent implements ACPAgent {
               toolInputs.set(block.id, block.arguments)
             }
           }
-          const text = normalizePiAssistantText(m?.content)
-          if (text) {
+          for (const { sessionUpdate, text } of piAssistantReplayChunks(m?.content)) {
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text }
-              }
+              update: { sessionUpdate, content: { type: 'text', text } }
             })
           }
         }

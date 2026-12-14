@@ -192,3 +192,44 @@ test('PiAcpAgent: a failed history replay closes the session rather than leaving
   const sessions = Reflect.get(agent, 'sessions') as { maybeGet(id: string): unknown }
   assert.equal(sessions.maybeGet('s1'), undefined)
 })
+
+test('PiAcpAgent: loadSession replays thinking from an aborted assistant message', async () => {
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as any).spawn = async () => {
+    return {
+      onEvent: () => () => {},
+      getMessages: async () => ({
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+          {
+            role: 'assistant',
+            stopReason: 'aborted',
+            content: [{ type: 'thinking', thinking: 'Considering the', thinkingSignature: '' }]
+          }
+        ]
+      }),
+      getAvailableThinkingLevels: async () => ['medium'],
+      getAvailableModels: async () => ({ models: [] }),
+      getState: async () => ({ thinkingLevel: 'medium' })
+    } as any
+  }
+
+  try {
+    const conn = new FakeAgentSideConnection()
+    const agent = new PiAcpAgent(asAgentConn(conn))
+    ;(agent as any).store = new FakeStore()
+
+    await agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] } as any)
+
+    const updates = conn.updates.map(u => (u as any).update)
+    assert.deepEqual(
+      updates.filter(u => u?.sessionUpdate === 'user_message_chunk' || u?.sessionUpdate === 'agent_thought_chunk'),
+      [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } },
+        { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Considering the' } }
+      ]
+    )
+  } finally {
+    PiRpcProcess.spawn = originalSpawn
+  }
+})
