@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { writeFakePiCommand } from '../helpers/fake-pi-command.js'
 
-test('PiAcpAgent: probes the pi version in the project cwd', { skip: process.platform === 'win32' }, async t => {
+test('PiAcpAgent: probes the pi version in the project cwd', async t => {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-version-'))
   const previousEnv = {
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
@@ -20,17 +21,14 @@ test('PiAcpAgent: probes the pi version in the project cwd', { skip: process.pla
     }
     rmSync(root, { recursive: true, force: true })
   })
-  const command = join(root, 'pi')
   const cwdLog = join(root, 'version-cwd')
-  writeFileSync(
-    command,
-    `#!${process.execPath}
-const fs = require('node:fs');
+  const command = writeFakePiCommand(
+    root,
+    `const fs = require('node:fs');
 if (process.argv[2] !== '--version') process.exit(1);
 fs.writeFileSync(${JSON.stringify(cwdLog)}, process.cwd());
 console.log('1.2.3');
-`,
-    { mode: 0o755 }
+`
   )
   writeFileSync(join(root, 'settings.json'), '{"quietStartup":false}')
   process.env.PI_CODING_AGENT_DIR = root
@@ -52,6 +50,6 @@ console.log('1.2.3');
 
   const response = await agent.newSession({ cwd: root, mcpServers: [] })
 
-  assert.equal(readFileSync(cwdLog, 'utf-8'), realpathSync(root))
+  assert.equal(realpathSync.native(readFileSync(cwdLog, 'utf-8')), realpathSync.native(root))
   assert.match(response._meta.piAcp.startupInfo ?? '', /pi v1\.2\.3/)
 })
