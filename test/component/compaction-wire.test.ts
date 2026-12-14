@@ -36,7 +36,14 @@ class CompactingProcess extends FakePiRpcProcess {
   }
 }
 
-function setup(t: TestContext) {
+class StillCompactingProcess extends CompactingProcess {
+  async prompt(message: string, attachments: unknown[] = []) {
+    await FakePiRpcProcess.prototype.prompt.call(this, message, attachments)
+    setImmediate(() => this.emit({ type: 'compaction_start', reason: 'threshold' }))
+  }
+}
+
+function setup(t: TestContext, Process: typeof CompactingProcess = CompactingProcess) {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-compaction-wire-'))
   const oldDir = process.env.PI_CODING_AGENT_DIR
   const oldPath = process.env.PATH
@@ -54,7 +61,7 @@ function setup(t: TestContext) {
     const id = `compaction-${spawned++}`
     const file = join(root, `${id}.jsonl`)
     writeFileSync(file, JSON.stringify({ type: 'session', version: 3, id, cwd: root }) + '\n')
-    return new CompactingProcess(id, file)
+    return new Process(id, file)
   })
 
   const pipe = () =>
@@ -122,4 +129,27 @@ for (const advertised of [true, false]) {
       }
     )
   }
+}
+
+for (const operation of ['close', 'load'] as const) {
+  test(`ACP session/${operation} cancels a running compaction before it responds`, { timeout: 5000 }, async t => {
+    const { root, client, observer } = setup(t, StillCompactingProcess)
+    await client.initialize({ protocolVersion: 1, clientCapabilities: { session: { compaction: {} } } })
+    const { sessionId } = await client.newSession({ cwd: root, mcpServers: [] })
+    const prompt = client.prompt({ sessionId, prompt: [{ type: 'text', text: 'one' }] })
+    const compactions = () =>
+      observer.updates.flatMap(({ update }) => (update.sessionUpdate === 'compaction_update' ? [update] : []))
+    for (let i = 0; i < 100 && !compactions().length; i++) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(compactions().length, 1)
+
+    if (operation === 'close') await client.closeSession({ sessionId })
+    else await client.loadSession({ sessionId, cwd: root, mcpServers: [] })
+
+    const id = compactions()[0]?.compactionId
+    assert.deepEqual(compactions(), [
+      { sessionUpdate: 'compaction_update', compactionId: id, status: 'in_progress' },
+      { sessionUpdate: 'compaction_update', compactionId: id, status: 'cancelled' }
+    ])
+    assert.equal((await prompt).stopReason, 'cancelled')
+  })
 }

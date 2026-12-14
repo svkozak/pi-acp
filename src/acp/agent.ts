@@ -992,7 +992,7 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
-    this.sessions.close(params.sessionId)
+    await this.sessions.close(params.sessionId)
     return {}
   }
 
@@ -1039,7 +1039,7 @@ export class PiAcpAgent implements ACPAgent {
     // If the client is re-loading a session that is already active, tear down the existing
     // pi subprocess so we can start fresh and re-advertise commands reliably.
     // (Some clients may call session/load when restoring from history.)
-    this.sessions.close(params.sessionId)
+    await this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
 

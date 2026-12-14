@@ -13,7 +13,8 @@ class ExitingPiRpcProcess extends FakePiRpcProcess {
     return () => {}
   }
   exit() {
-    for (const handler of this.exitHandlers) handler(new Error('pi process exited (code=1, signal=null)'))
+    const error = new Error('pi process exited (code=1, signal=null):\nstderr line with /private/path and secret')
+    for (const handler of this.exitHandlers) handler(error)
   }
 }
 
@@ -89,8 +90,9 @@ test('each compaction gets its own id', async () => {
   assert.notEqual(ids[0], ids[2])
 })
 
-test('a failed compaction reports its error and still fails the prompt', async () => {
+test('a failed compaction reports fixed text, not the raw provider error, and still fails the prompt', async () => {
   const { session, proc, conn } = setup(true)
+  const raw = `Summary failed: 400 {"error":{"message":"secret-token in prompt"}}\n${'x'.repeat(10_000)}`
   const failed = assert.rejects(session.prompt('one'), /Summary failed/)
   proc.emit({ type: 'compaction_start', reason: 'threshold' })
   proc.emit({
@@ -98,7 +100,7 @@ test('a failed compaction reports its error and still fails the prompt', async (
     reason: 'threshold',
     result: undefined,
     aborted: false,
-    errorMessage: 'Summary failed'
+    errorMessage: raw
   })
   proc.emit({ type: 'agent_settled' })
   await failed
@@ -106,7 +108,7 @@ test('a failed compaction reports its error and still fails the prompt', async (
     compactions(conn).map(({ status, error }) => ({ status, error })),
     [
       { status: 'in_progress', error: undefined },
-      { status: 'failed', error: 'Summary failed' }
+      { status: 'failed', error: 'Compaction failed.' }
     ]
   )
   assert.deepEqual(texts(conn), [])
@@ -144,10 +146,64 @@ test('a compaction end without a start still opens the entry before closing it',
   assert.equal(closed?.compactionId, opened?.compactionId)
 })
 
+test('a failed retry after overflow compaction leaves the completed entry as the only one', async () => {
+  const { session, proc, conn } = setup(true)
+  const failed = assert.rejects(session.prompt('one'), /recovery failed/)
+  proc.emit({ type: 'compaction_start', reason: 'overflow' })
+  proc.emit({ type: 'compaction_end', reason: 'overflow', result: { summary: 's' }, aborted: false, willRetry: true })
+  proc.emit({
+    type: 'compaction_end',
+    reason: 'overflow',
+    result: undefined,
+    aborted: false,
+    willRetry: false,
+    errorMessage: 'Context overflow recovery failed after one compact-and-retry attempt.'
+  })
+  proc.emit({ type: 'agent_settled' })
+  await failed
+  const [opened, closed, ...rest] = compactions(conn)
+  assert.equal(rest.length, 0)
+  assert.equal(opened?.status, 'in_progress')
+  assert.deepEqual(closed, {
+    sessionUpdate: 'compaction_update',
+    compactionId: opened?.compactionId,
+    status: 'completed'
+  })
+})
+
+test('a new compaction after an overflow retry still gets its own entry', async () => {
+  const { session, proc, conn } = setup(true)
+  const failed = assert.rejects(session.prompt('one'), /Compaction failed/)
+  proc.emit({ type: 'compaction_start', reason: 'overflow' })
+  proc.emit({ type: 'compaction_end', reason: 'overflow', result: { summary: 's' }, aborted: false, willRetry: true })
+  proc.emit({ type: 'compaction_start', reason: 'overflow' })
+  proc.emit({
+    type: 'compaction_end',
+    reason: 'overflow',
+    result: undefined,
+    aborted: false,
+    willRetry: false,
+    errorMessage: 'Compaction failed'
+  })
+  proc.emit({ type: 'agent_settled' })
+  await failed
+  const updates = compactions(conn)
+  assert.deepEqual(
+    updates.map(update => update.status),
+    ['in_progress', 'completed', 'in_progress', 'failed']
+  )
+  assert.notEqual(updates[2]?.compactionId, updates[0]?.compactionId)
+  assert.equal(updates[3]?.compactionId, updates[2]?.compactionId)
+})
+
 test('pi exiting during a compaction fails it once', async () => {
   const proc = new ExitingPiRpcProcess()
   const { session, conn } = setup(true, proc)
-  const failed = assert.rejects(session.prompt('one'), /pi process exited/)
+  const failed = assert.rejects(session.prompt('one'), (error: Error) => {
+    assert.match(error.message, /pi process exited/)
+    assert.doesNotMatch(error.message, /stderr line/)
+    return true
+  })
   proc.emit({ type: 'compaction_start', reason: 'threshold' })
   proc.exit()
   proc.emit({ type: 'compaction_end', reason: 'threshold', result: undefined, aborted: true })
@@ -157,9 +213,63 @@ test('pi exiting during a compaction fails it once', async () => {
     compactions(conn).map(({ status, error }) => ({ status, error })),
     [
       { status: 'in_progress', error: undefined },
-      { status: 'failed', error: 'pi process exited (code=1, signal=null)' }
+      { status: 'failed', error: 'The pi process exited during compaction.' }
     ]
   )
+})
+
+test('closing the session during a compaction cancels it once and sends nothing else', async () => {
+  const { session, proc, conn } = setup(true)
+  const prompt = session.prompt('one')
+  proc.emit({ type: 'compaction_start', reason: 'threshold' })
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'queued text' } })
+  await session.dispose()
+  await session.dispose()
+  assert.equal(await prompt, 'cancelled')
+  await tick()
+  const delivered = conn.updates.map(({ update }) => update)
+  const opened = delivered.findIndex(update => update.sessionUpdate === 'compaction_update')
+  const [first, last, ...rest] = compactions(conn)
+  assert.equal(rest.length, 0)
+  assert.equal(first?.status, 'in_progress')
+  assert.deepEqual(last, { sessionUpdate: 'compaction_update', compactionId: first?.compactionId, status: 'cancelled' })
+  assert.deepEqual(
+    delivered.slice(opened).map(update => update.sessionUpdate),
+    ['compaction_update', 'compaction_update']
+  )
+})
+
+for (const ending of ['completed', 'failed'] as const) {
+  test(`closing the session keeps a ${ending} compaction that is still queued`, async () => {
+    const { session, proc, conn } = setup(true)
+    conn.sessionUpdateDelayMs = 20
+    const prompt = session.prompt('one')
+    proc.emit({ type: 'compaction_start', reason: 'threshold' })
+    proc.emit({
+      type: 'compaction_end',
+      reason: 'threshold',
+      aborted: false,
+      ...(ending === 'completed' ? { result: { summary: 's' } } : { result: undefined, errorMessage: 'x' })
+    })
+    await session.dispose()
+    await prompt.catch(() => {})
+    const [first, last, ...rest] = compactions(conn)
+    assert.equal(rest.length, 0)
+    assert.equal(first?.status, 'in_progress')
+    assert.equal(last?.compactionId, first?.compactionId)
+    assert.equal(last?.status, ending)
+  })
+}
+
+test('closing a session with no compaction does not wait for queued updates', async () => {
+  const { session, proc, conn } = setup(true)
+  conn.sessionUpdateDelayMs = 1000
+  const prompt = session.prompt('one')
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'text' } })
+  const started = Date.now()
+  await session.dispose()
+  assert.ok(Date.now() - started < 100)
+  assert.equal(await prompt, 'cancelled')
 })
 
 test('manual compaction sends no compaction entry', async () => {
