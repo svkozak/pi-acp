@@ -16,6 +16,8 @@ import {
   type NewSessionRequest,
   type PromptRequest,
   type PromptResponse,
+  type ResumeSessionRequest,
+  type ResumeSessionResponse,
   type SessionConfigOption,
   type SessionInfo,
   type SetSessionConfigOptionRequest,
@@ -31,11 +33,7 @@ import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import {
-  displayedCustomMessageText,
-  normalizePiAssistantText,
-  normalizePiMessageText
-} from './translate/pi-messages.js'
+import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
@@ -320,7 +318,9 @@ export class PiAcpAgent implements ACPAgent {
           // Enables a native session picker in clients that support it.
           list: {},
           close: {},
-          delete: {}
+          delete: {},
+          // Reopens a session like `session/load`, but without replaying its history.
+          resume: {}
         }
       }
     }
@@ -1038,14 +1038,31 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
+    return this.reopenSession(params, { replayHistory: true })
+  }
+
+  async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    return this.reopenSession(params, { replayHistory: false })
+  }
+
+  private async reopenSession(
+    params: LoadSessionRequest | ResumeSessionRequest,
+    opts: { replayHistory: boolean }
+  ): Promise<LoadSessionResponse> {
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
 
-    // If the client is re-loading a session that is already active, tear down the existing
-    // pi subprocess so we can start fresh and re-advertise commands reliably.
-    // (Some clients may call session/load when restoring from history.)
-    this.sessions.close(params.sessionId)
+    // A restore already under way (e.g. after pi crashed) was started with another request's
+    // options; let it finish so this request's apply.
+    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+
+    // Resuming a session whose pi is still running reattaches to it, keeping any turn in progress.
+    // Otherwise tear down the existing pi subprocess so we can start fresh and re-advertise
+    // commands reliably. (Some clients may call session/load when restoring from history.)
+    const live = this.sessions.maybeGet(params.sessionId)
+    const reattach = !opts.replayHistory && live !== undefined && !live.isClosed && live.cwd === params.cwd
+    if (!reattach) this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
 
@@ -1055,23 +1072,26 @@ export class PiAcpAgent implements ACPAgent {
     }
 
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
-    const session = await this.restoreSession(params.sessionId, {
-      cwd: params.cwd,
-      mcpServers: params.mcpServers,
-      announce: false
-    })
+    const session =
+      reattach && live
+        ? live
+        : await this.restoreSession(params.sessionId, {
+            cwd: params.cwd,
+            mcpServers: params.mcpServers,
+            announce: false
+          })
     const proc = session.proc
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       configuration = await getSessionConfiguration(proc)
     } catch (err) {
-      this.closeIfCurrent(session)
+      if (!reattach) this.closeIfCurrent(session)
       throw err
     }
     const { configOptions, models, modes } = configuration
 
-    // Replay full conversation history. A session left unannounced would never show output, so a
-    // failure here closes it.
+    // Replay full conversation history (session/load only). A session left unannounced would never
+    // show output, so a failure here closes it.
     try {
       this.store.upsert({
         sessionId: params.sessionId,
@@ -1079,7 +1099,8 @@ export class PiAcpAgent implements ACPAgent {
         sessionFile: stored.sessionFile
       })
 
-      const data = (await proc.getMessages()) as any
+      // `session/load` replays the full conversation history; `session/resume` must not.
+      const data = opts.replayHistory ? ((await proc.getMessages()) as any) : null
       const messages = Array.isArray(data?.messages) ? data.messages : []
       // A toolResult message carries only the output; the call's arguments live on the assistant
       // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
@@ -1115,14 +1136,10 @@ export class PiAcpAgent implements ACPAgent {
               toolInputs.set(block.id, block.arguments)
             }
           }
-          const text = normalizePiAssistantText(m?.content)
-          if (text) {
+          for (const { sessionUpdate, text } of piAssistantReplayChunks(m?.content)) {
             await this.conn.sessionUpdate({
               sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text }
-              }
+              update: { sessionUpdate, content: { type: 'text', text } }
             })
           }
         }
