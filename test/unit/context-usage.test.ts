@@ -36,8 +36,7 @@ function makeSession(proc: FakePiRpcProcess, conn: FakeAgentSideConnection): PiA
     cwd: process.cwd(),
     mcpServers: [],
     proc: proc as any,
-    conn: asAgentConn(conn),
-    fileCommands: []
+    conn: asAgentConn(conn)
   })
 }
 
@@ -56,6 +55,35 @@ test('PiAcpSession: context usage request specifies the auxiliary timeout', asyn
   assert.deepEqual(conn.updates, [
     { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 100, size: 100_000 } }
   ])
+})
+
+test('PiAcpSession: usage_update carries the session cost in USD', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  proc.sessionStats = { cost: 0.0906, contextUsage: { tokens: 100, contextWindow: 100_000 } }
+
+  await makeSession(proc, conn).publishContextUsage()
+
+  assert.deepEqual(conn.updates, [
+    {
+      sessionId: 's1',
+      update: { sessionUpdate: 'usage_update', used: 100, size: 100_000, cost: { amount: 0.0906, currency: 'USD' } }
+    }
+  ])
+})
+
+test('PiAcpSession: usage_update omits a missing, zero or unusable cost', async () => {
+  for (const cost of [undefined, 0, Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+    const conn = new FakeAgentSideConnection()
+    const proc = new FakePiRpcProcess()
+    proc.sessionStats = { cost, contextUsage: { tokens: 100, contextWindow: 100_000 } }
+
+    await makeSession(proc, conn).publishContextUsage()
+
+    assert.deepEqual(conn.updates, [
+      { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 100, size: 100_000 } }
+    ])
+  }
 })
 
 test('PiAcpAgent: newSession publishes context usage only after the response is returned', async () => {
@@ -200,5 +228,173 @@ test('PiAcpAgent: switching the thinking level does not publish context usage', 
   assert.equal(
     conn.updates.some(u => u.update.sessionUpdate === 'usage_update'),
     false
+  )
+})
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+async function until(condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 100 && !condition(); i++) await tick()
+  assert.ok(condition())
+}
+const usageUpdates = (conn: FakeAgentSideConnection) =>
+  conn.updates.flatMap(({ update }) => (update.sessionUpdate === 'usage_update' ? [update.used] : []))
+const stats = (tokens: number) => ({ contextUsage: { tokens, contextWindow: 100_000 } })
+
+/** Holds each stats request until the test releases it; answers with the stats at request time. */
+class SlowStatsProcess extends FakePiRpcProcess {
+  readonly requests: Array<() => void> = []
+  override async getSessionStats() {
+    this.getSessionStatsCount += 1
+    const snapshot = this.sessionStats
+    await new Promise<void>(resolve => this.requests.push(resolve))
+    return snapshot
+  }
+}
+
+test('PiAcpSession: context usage refreshes as each message of a turn ends', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = makeSession(proc, conn)
+  const prompt = session.prompt('read the file')
+
+  for (const [role, tokens] of [
+    ['user', 100],
+    ['assistant', 250],
+    ['toolResult', 900],
+    ['assistant', 1_000]
+  ] as const) {
+    proc.sessionStats = stats(tokens)
+    proc.emit({ type: 'message_end', message: { role, content: [], stopReason: 'stop' } })
+    await until(() => usageUpdates(conn).at(-1) === tokens)
+  }
+
+  assert.deepEqual(usageUpdates(conn), [100, 250, 900, 1_000])
+  proc.sessionStats = stats(1_000)
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await prompt, 'end_turn')
+  // The final count matches the last refresh, so settling doesn't repeat it.
+  assert.deepEqual(usageUpdates(conn), [100, 250, 900, 1_000])
+})
+
+test('PiAcpSession: messages that end during a stats request share one follow-up request', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new SlowStatsProcess()
+  makeSession(proc, conn)
+
+  proc.sessionStats = stats(100)
+  proc.emit({ type: 'message_end', message: { role: 'toolResult', content: [] } })
+  for (const tokens of [200, 300, 400]) {
+    proc.sessionStats = stats(tokens)
+    proc.emit({ type: 'message_end', message: { role: 'toolResult', content: [] } })
+  }
+  assert.equal(proc.getSessionStatsCount, 1)
+
+  proc.requests.shift()!()
+  await until(() => proc.requests.length === 1)
+  assert.equal(proc.getSessionStatsCount, 2)
+  proc.requests.shift()!()
+  await until(() => usageUpdates(conn).length === 2)
+
+  assert.equal(proc.getSessionStatsCount, 2)
+  assert.deepEqual(usageUpdates(conn), [100, 400])
+})
+
+test('PiAcpSession: explicit context usage publishes repeat an unchanged value', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = makeSession(proc, conn)
+  proc.sessionStats = stats(500)
+
+  proc.emit({ type: 'message_end', message: { role: 'user', content: [] } })
+  await tick()
+  await session.publishContextUsage()
+
+  assert.deepEqual(usageUpdates(conn), [500, 500])
+})
+
+test('PiAcpSession: settling waits for a fresh request when a message ended during the one in flight', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new SlowStatsProcess()
+  const session = makeSession(proc, conn)
+  let settled = false
+  const prompt = session.prompt('hi').finally(() => {
+    settled = true
+  })
+
+  proc.sessionStats = stats(100)
+  proc.emit({ type: 'message_end', message: { role: 'toolResult', content: [] } })
+  proc.sessionStats = stats(200)
+  proc.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'stop' } })
+  proc.emit({ type: 'agent_settled' })
+
+  proc.requests.shift()!()
+  await until(() => proc.requests.length === 1)
+  assert.equal(settled, false)
+  proc.requests.shift()!()
+  assert.equal(await prompt, 'end_turn')
+
+  assert.deepEqual(usageUpdates(conn), [100, 200])
+  await tick()
+  assert.equal(proc.getSessionStatsCount, 2)
+  assert.deepEqual(usageUpdates(conn), [100, 200])
+})
+
+test('PiAcpSession: settling shares the request in flight when nothing changed since it started', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new SlowStatsProcess()
+  const session = makeSession(proc, conn)
+  const prompt = session.prompt('hi')
+
+  proc.sessionStats = stats(100)
+  proc.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'stop' } })
+  proc.emit({ type: 'agent_settled' })
+  await tick()
+  proc.requests.shift()!()
+
+  assert.equal(await prompt, 'end_turn')
+  assert.equal(proc.getSessionStatsCount, 1)
+  assert.deepEqual(usageUpdates(conn), [100])
+})
+
+test('PiAcpSession: settling waits at most one stats timeout for context usage', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const conn = new FakeAgentSideConnection()
+  const proc = new SlowStatsProcess()
+  const session = makeSession(proc, conn)
+  let settled = false
+  const prompt = session.prompt('hi').finally(() => {
+    settled = true
+  })
+
+  proc.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'stop' } })
+  proc.emit({ type: 'agent_settled' })
+  await tick()
+  t.mock.timers.tick(SESSION_STATS_TIMEOUT_MS - 1)
+  await tick()
+  assert.equal(settled, false)
+
+  t.mock.timers.tick(1)
+  assert.equal(await prompt, 'end_turn')
+})
+
+test('PiAcpSession: an explicit publish does not reuse a request started before it', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new SlowStatsProcess()
+  const session = makeSession(proc, conn)
+
+  proc.sessionStats = { contextUsage: { tokens: 100, contextWindow: 200_000 } }
+  proc.emit({ type: 'message_end', message: { role: 'toolResult', content: [] } })
+  // e.g. the model changed to one with a larger window
+  proc.sessionStats = { contextUsage: { tokens: 100, contextWindow: 1_000_000 } }
+  const published = session.publishContextUsage()
+
+  proc.requests.shift()!()
+  await until(() => proc.requests.length === 1)
+  proc.requests.shift()!()
+  await published
+
+  assert.deepEqual(
+    conn.updates.flatMap(({ update }) => (update.sessionUpdate === 'usage_update' ? [update.size] : [])),
+    [200_000, 1_000_000]
   )
 })

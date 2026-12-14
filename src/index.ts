@@ -1,19 +1,19 @@
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
 import { PiAcpAgent } from './acp/agent.js'
-import { getPiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
+import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
 // Terminal Auth entrypoint. The ACP client launches the agent with `--terminal-login`.
 if (process.argv.includes('--terminal-login')) {
   const { spawnSync } = await import('node:child_process')
-  const cmd = getPiCommand(process.env.PI_ACP_PI_COMMAND)
-  const res = spawnSync(cmd, [], {
-    stdio: 'inherit',
-    env: process.env,
-    shell: shouldUseShellForPiCommand(cmd)
-  })
+  const { default: crossSpawn } = await import('cross-spawn')
+  const requested = getPiCommand(process.env.PI_ACP_PI_COMMAND)
+  const cmd = resolvePiCommand(requested)
+  // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
+  const run = cmd && shouldUseShellForPiCommand(cmd) ? crossSpawn.sync : spawnSync
+  const res = cmd ? run(cmd, [], { stdio: 'inherit', env: process.env }) : null
 
-  if ((res as any).error && (res as any).error.code === 'ENOENT') {
+  if (!res || ((res as any).error && (res as any).error.code === 'ENOENT')) {
     process.stderr.write(
-      `pi-acp: could not start pi (command not found: ${cmd}). Install it via \`npm install -g @earendil-works/pi-coding-agent\` or ensure \`pi\` is on your PATH.\n`
+      `pi-acp: could not start pi (command not found: ${cmd ?? requested}). Install it via \`npm install -g @earendil-works/pi-coding-agent\` or ensure \`pi\` is on your PATH.\n`
     )
     process.exit(1)
   }
@@ -49,12 +49,16 @@ const output = new ReadableStream<Uint8Array>({
 
 const stream = ndJsonStream(input, output)
 
-const agent = new AgentSideConnection(conn => new PiAcpAgent(conn), stream)
+let agent: PiAcpAgent
+const connection = new AgentSideConnection(conn => {
+  agent = new PiAcpAgent(conn)
+  return agent
+}, stream)
 
 function shutdown() {
   try {
     // Best-effort: dispose session subprocesses when the client disconnects.
-    ;(agent as any)?.agent?.dispose?.()
+    agent.dispose()
   } catch {
     // ignore
   }
@@ -65,6 +69,8 @@ function shutdown() {
   }
 }
 
+void connection.closed.then(shutdown)
+
 process.stdin.on('end', shutdown)
 process.stdin.on('close', shutdown)
 
@@ -73,10 +79,4 @@ process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 
 // Avoid crashing if the client closes stdout early.
-process.stdout.on('error', () => {
-  try {
-    process.exit(0)
-  } catch {
-    // ignore
-  }
-})
+process.stdout.on('error', shutdown)

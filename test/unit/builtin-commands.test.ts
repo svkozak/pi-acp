@@ -19,7 +19,7 @@ test('PiAcpAgent: /steering is handled adapter-side', async () => {
   proc.getState = async () => ({ steeringMode: 'one-at-a-time' })
 
   const agent = new PiAcpAgent(asAgentConn(conn))
-  ;(agent as any).sessions = new FakeSessions({ sessionId: 's1', proc, fileCommands: [] }) as any
+  ;(agent as any).sessions = new FakeSessions({ sessionId: 's1', proc }) as any
 
   const res = await agent.prompt({
     sessionId: 's1',
@@ -45,7 +45,6 @@ test('PiAcpAgent: /name sets session display name adapter-side', async () => {
   ;(agent as any).sessions = new FakeSessions({
     sessionId: 's1',
     proc,
-    fileCommands: [],
     async setSessionName(name: string) {
       await proc.setSessionName(name)
       await conn.sessionUpdate({
@@ -68,4 +67,23 @@ test('PiAcpAgent: /name sets session display name adapter-side', async () => {
 
   const last = conn.updates.at(-1)
   assert.match((last as any).update.content.text, /Session name set: My Session/)
+})
+
+test('PiAcpAgent: a slash command typed after spaces reaches pi as a command, as in pi', async () => {
+  const conn = new FakeAgentSideConnection()
+  const sent: string[] = []
+  const session = {
+    sessionId: 's1',
+    async prompt(message: string) {
+      sent.push(message)
+      return 'end_turn' as const
+    }
+  }
+  const agent = new PiAcpAgent(asAgentConn(conn))
+  Object.defineProperty(agent, 'sessions', { value: new FakeSessions(session) })
+
+  for (const text of ['  /skill:foo do it', '  keep my spaces']) {
+    await agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text }] })
+  }
+  assert.deepEqual(sent, ['/skill:foo do it', '  keep my spaces'])
 })

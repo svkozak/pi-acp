@@ -1,4 +1,4 @@
-import type { AgentSideConnection } from '@agentclientprotocol/sdk'
+import type { AgentSideConnection, CreateElicitationRequest, CreateElicitationResponse } from '@agentclientprotocol/sdk'
 import type { PiRpcEvent, PiSessionStats } from '../../src/pi-rpc/process.js'
 
 type SessionUpdateMsg = Parameters<AgentSideConnection['sessionUpdate']>[0]
@@ -6,11 +6,25 @@ type SessionUpdateMsg = Parameters<AgentSideConnection['sessionUpdate']>[0]
 export class FakeAgentSideConnection {
   readonly updates: SessionUpdateMsg[] = []
   readonly permissionRequests: unknown[] = []
+  sessionUpdateDelayMs = 0
   nextPermissionResponse: { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } } = {
     outcome: { outcome: 'selected', optionId: 'allow' }
   }
 
+  readonly elicitationRequests: CreateElicitationRequest[] = []
+  /** What `unstable_createElicitation` resolves with; an Error is thrown instead. */
+  nextElicitationResponse: CreateElicitationResponse | Error = { action: 'cancel' }
+
+  async unstable_createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
+    this.elicitationRequests.push(params)
+    if (this.nextElicitationResponse instanceof Error) throw this.nextElicitationResponse
+    return this.nextElicitationResponse
+  }
+
   async sessionUpdate(msg: SessionUpdateMsg): Promise<void> {
+    if (this.sessionUpdateDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, this.sessionUpdateDelayMs))
+    }
     this.updates.push(msg)
   }
 
@@ -28,6 +42,9 @@ export class FakePiRpcProcess {
   // spies
   readonly prompts: Array<{ message: string; attachments: unknown[] }> = []
   readonly extensionUiResponses: unknown[] = []
+  readonly steers: Array<{ message: string; images: unknown[] }> = []
+  /** When set, `steer()` rejects with this error. */
+  steerError: unknown = null
   abortCount = 0
   getSessionStatsCount = 0
 
@@ -49,6 +66,13 @@ export class FakePiRpcProcess {
   async prompt(message: string, attachments: unknown[] = []): Promise<void> {
     this.prompts.push({ message, attachments })
   }
+
+  async steer(message: string, images: unknown[] = []): Promise<void> {
+    if (this.steerError) throw this.steerError
+    this.steers.push({ message, images })
+  }
+
+  async clearQueue(): Promise<void> {}
 
   async abort(): Promise<void> {
     this.abortCount += 1
