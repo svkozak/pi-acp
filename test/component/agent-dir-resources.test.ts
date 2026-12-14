@@ -2,9 +2,10 @@ import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, sep } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+import { renderMarkdownEscapes } from '../helpers/markdown.js'
 
 function resourceFixture(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-agent-dir-'))
@@ -72,17 +73,15 @@ for (const custom of [false, true]) {
     const startupInfo = response._meta.piAcp.startupInfo
     assert.ok(startupInfo)
     assert.equal(emittedStartupInfo, startupInfo)
-    const startupLine = (...parts: string[]) =>
-      `- ${join(...parts)
-        .split(sep)
-        .join(sep === '\\' ? '\\\\' : sep)}`
+    const startupLine = (...parts: string[]) => `- ${join(...parts)}`
     const context = startupInfo.split('## Context\n')[1]?.split('\n## ')[0]?.split('\n')[0]
-    assert.equal(context, startupLine(project, 'AGENTS.md'))
+    assert.equal(context && renderMarkdownEscapes(context), startupLine(project, 'AGENTS.md'))
     const content = startupInfo.split('## Extensions\n')[1]?.split('\n## ')[0]
     assert.ok(content)
     const items = content
       .split('\n')
       .filter(line => line.startsWith('- '))
+      .map(renderMarkdownEscapes)
       .sort()
     assert.deepEqual(items, [
       startupLine(
