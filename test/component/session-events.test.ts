@@ -323,7 +323,7 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.deepEqual((conn.updates[0]!.update as any)._meta, {
     terminal_info: { terminal_id: 't1', cwd: process.cwd() }
   })
-  assert.equal((conn.updates[0]!.update as any).rawInput, undefined)
+  assert.deepEqual((conn.updates[0]!.update as any).rawInput, { command: 'ls' })
 
   assert.equal(conn.updates[1]!.update.sessionUpdate, 'tool_call_update')
   assert.equal((conn.updates[1]!.update as any).toolCallId, 't1')
