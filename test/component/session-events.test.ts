@@ -942,10 +942,15 @@ test('PiAcpSession: waits for streamed tool paths to complete before emitting lo
 
   assert.equal(conn.updates.length, 4)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
+  assert.equal((conn.updates[0]!.update as any).title, 'write')
   for (const update of conn.updates.slice(0, -1)) {
     assert.equal((update.update as any).locations, undefined)
   }
+  for (const update of conn.updates.slice(1, -1)) {
+    assert.equal((update.update as any).title, undefined)
+  }
   assert.equal(conn.updates[3]!.update.sessionUpdate, 'tool_call_update')
+  assert.equal((conn.updates[3]!.update as any).title, 'write /tmp/test.txt')
   assert.deepEqual((conn.updates[3]!.update as any).locations, [{ path: '/tmp/test.txt' }])
 })
 
@@ -986,6 +991,7 @@ test('PiAcpSession: surfaces a streamed tool call from the slim toolcall_start o
     rawInput: undefined
   })
   assert.equal(conn.updates[1]!.update.sessionUpdate, 'tool_call_update')
+  assert.equal((conn.updates[1]!.update as any).title, 'write /tmp/test.txt')
   assert.deepEqual((conn.updates[1]!.update as any).locations, [{ path: '/tmp/test.txt' }])
   assert.deepEqual((conn.updates[1]!.update as any).rawInput, { path: '/tmp/test.txt', content: 'hi' })
 })
@@ -1018,6 +1024,7 @@ test('PiAcpSession: emits edit tool line when oldText matches uniquely', async (
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
+  assert.equal((conn.updates[0]!.update as any).title, 'edit a.txt')
   assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: filePath, line: 3 }])
 })
 
