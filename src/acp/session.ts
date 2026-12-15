@@ -207,6 +207,10 @@ function getEditOldTexts(args: unknown): string[] {
   return oldTexts
 }
 
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
 export function toToolCallLocations(
   toolName: string,
   args: unknown,
@@ -219,11 +223,33 @@ export function toToolCallLocations(
   if (toolName === 'read') {
     // pi's offset and ACP's line are both 1-based.
     const offset = (args as { offset?: unknown }).offset
-    line = typeof offset === 'number' && Number.isSafeInteger(offset) && offset > 0 ? offset : undefined
+    line = isPositiveSafeInt(offset) ? offset : undefined
   }
 
   const resolvedPath = isAbsolute(path) ? path : resolvePath(cwd, path)
   return [{ path: resolvedPath, ...(typeof line === 'number' ? { line } : {}) }]
+}
+
+export function toToolCallTitle(toolName: string, args: unknown): string {
+  const path = getToolPath(args)?.trim()
+  if (!path) return toolName
+
+  if (toolName === 'read') {
+    const record = args as { offset?: unknown; limit?: unknown }
+    const offset = isPositiveSafeInt(record.offset) ? record.offset : undefined
+    const limit = isPositiveSafeInt(record.limit) ? record.limit : undefined
+    if (offset !== undefined && limit !== undefined) {
+      if (limit - 1 <= Number.MAX_SAFE_INTEGER - offset) {
+        return `${toolName} ${path} (${offset} - ${offset + (limit - 1)})`
+      }
+    } else if (limit !== undefined) {
+      return `${toolName} ${path} (1 - ${limit})`
+    } else if (offset !== undefined) {
+      return `${toolName} ${path} (from line ${offset})`
+    }
+  }
+
+  return `${toolName} ${path}`
 }
 
 export class SessionManager {
@@ -1083,8 +1109,9 @@ export class PiAcpSession {
                     }
                   })()
 
-            const locations =
-              ame.type === 'toolcall_end' ? toToolCallLocations(toolName, rawInput, this.cwd) : undefined
+            const complete = ame.type === 'toolcall_end'
+            const locations = complete ? toToolCallLocations(toolName, rawInput, this.cwd) : undefined
+            const title = complete ? toToolCallTitle(toolName, rawInput) : undefined
             const existingStatus = this.currentToolCalls.get(toolCallId)
             // Keep the status already reported for this call.
             const status = existingStatus ?? 'pending'
@@ -1105,7 +1132,7 @@ export class PiAcpSession {
               this.emit({
                 sessionUpdate: 'tool_call',
                 toolCallId,
-                title: toolName,
+                title: title ?? toolName,
                 kind: toToolKind(toolName),
                 status,
                 locations,
@@ -1117,6 +1144,7 @@ export class PiAcpSession {
               this.emit({
                 sessionUpdate: 'tool_call_update',
                 toolCallId,
+                ...(title ? { title } : {}),
                 status,
                 locations,
                 rawInput
@@ -1180,6 +1208,7 @@ export class PiAcpSession {
         }
 
         const locations = toToolCallLocations(toolName, args, this.cwd, line)
+        const title = toToolCallTitle(toolName, args)
 
         // If we already surfaced the tool call while the model streamed it, just transition.
         if (!this.currentToolCalls.has(toolCallId)) {
@@ -1187,7 +1216,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call',
             toolCallId,
-            title: toolName,
+            title,
             kind: toToolKind(toolName),
             status: 'in_progress',
             locations,
@@ -1198,6 +1227,7 @@ export class PiAcpSession {
           this.emit({
             sessionUpdate: 'tool_call_update',
             toolCallId,
+            title,
             status: 'in_progress',
             locations,
             rawInput: args

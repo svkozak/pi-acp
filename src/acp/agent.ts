@@ -30,7 +30,7 @@ import {
   type ForkSessionResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
-import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
+import { SessionManager, toToolCallLocations, toToolCallTitle, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
@@ -1198,7 +1198,7 @@ export class PiAcpAgent implements ACPAgent {
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: toolName,
+              title: toToolCallTitle(toolName, toolInput),
               kind: toToolKind(toolName),
               status: isError ? 'failed' : 'completed',
               locations: toToolCallLocations(toolName, toolInput, params.cwd),
