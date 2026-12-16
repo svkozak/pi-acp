@@ -222,13 +222,90 @@ test('PiAcpAgent: loadSession replays thinking from an aborted assistant message
     await agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] } as any)
 
     const updates = conn.updates.map(u => (u as any).update)
+    const replayed = updates.filter(
+      u => u?.sessionUpdate === 'user_message_chunk' || u?.sessionUpdate === 'agent_thought_chunk'
+    )
+    assert.ok(replayed.every(u => typeof u.messageId === 'string' && u.messageId.length > 0))
+    assert.notEqual(replayed[0].messageId, replayed[1].messageId, 'replayed messages keep distinct identities')
     assert.deepEqual(
-      updates.filter(u => u?.sessionUpdate === 'user_message_chunk' || u?.sessionUpdate === 'agent_thought_chunk'),
+      replayed.map(({ sessionUpdate, content }) => ({ sessionUpdate, content })),
       [
         { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } },
         { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Considering the' } }
       ]
     )
+  } finally {
+    PiRpcProcess.spawn = originalSpawn
+  }
+})
+
+test('PiAcpAgent: loadSession replay gives every saved message its own messageId', async () => {
+  const originalSpawn = PiRpcProcess.spawn
+  ;(PiRpcProcess as any).spawn = async () => {
+    return {
+      onEvent: () => () => {},
+      getMessages: async () => ({
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'first question' }] },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'Reasoning one', thinkingSignature: '' },
+              { type: 'text', text: 'Answer one' }
+            ]
+          },
+          { role: 'user', content: [{ type: 'text', text: 'second question' }] },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'Reasoning two', thinkingSignature: '' },
+              { type: 'text', text: 'Answer two' }
+            ]
+          }
+        ]
+      }),
+      getAvailableThinkingLevels: async () => ['medium'],
+      getAvailableModels: async () => ({ models: [] }),
+      getState: async () => ({ thinkingLevel: 'medium' })
+    } as any
+  }
+
+  try {
+    const conn = new FakeAgentSideConnection()
+    const agent = new PiAcpAgent(asAgentConn(conn))
+    ;(agent as any).store = new FakeStore()
+
+    await agent.loadSession({ sessionId: 's1', cwd: '/tmp/project', mcpServers: [] } as any)
+
+    const replayed = conn.updates
+      .map(u => (u as any).update)
+      .filter(
+        u =>
+          u?.sessionUpdate === 'user_message_chunk' ||
+          u?.sessionUpdate === 'agent_message_chunk' ||
+          u?.sessionUpdate === 'agent_thought_chunk'
+      )
+    assert.deepEqual(
+      replayed.map(({ sessionUpdate, content }) => ({
+        sessionUpdate,
+        text: content.type === 'text' ? content.text : ''
+      })),
+      [
+        { sessionUpdate: 'user_message_chunk', text: 'first question' },
+        { sessionUpdate: 'agent_thought_chunk', text: 'Reasoning one' },
+        { sessionUpdate: 'agent_message_chunk', text: 'Answer one' },
+        { sessionUpdate: 'user_message_chunk', text: 'second question' },
+        { sessionUpdate: 'agent_thought_chunk', text: 'Reasoning two' },
+        { sessionUpdate: 'agent_message_chunk', text: 'Answer two' }
+      ]
+    )
+    const ids = replayed.map(u => u.messageId)
+    assert.ok(ids.every(id => typeof id === 'string' && id.length > 0))
+    assert.notEqual(ids[0], ids[3], 'each saved user message gets its own id')
+    assert.notEqual(ids[1], ids[4], 'each saved assistant message gets its own id')
+    assert.equal(ids[1], ids[2], 'thinking and text of one assistant message share an id')
+    assert.equal(ids[4], ids[5], 'thinking and text of one assistant message share an id')
+    assert.notEqual(ids[0], ids[1], 'user and assistant messages never share an id')
   } finally {
     PiRpcProcess.spawn = originalSpawn
   }
