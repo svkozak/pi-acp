@@ -1536,13 +1536,10 @@ function buildConfigOptions(state: {
 
 // Clients may reject a model whose display name is blank or equal to its id
 // (JetBrains IDEs drop the whole selector in that case), so always derive a distinct one.
-function advertisedModel(provider: string, id: string, rawName: unknown): AdvertisedModel {
-  const name = String(rawName ?? '').trim() || id
-  return {
-    modelId: `${provider}/${id}`,
-    name: name === id ? `${id} (${provider})` : `${provider}/${name}`,
-    description: null
-  }
+function advertisedModel(provider: string, id: string, name: string, short: boolean): AdvertisedModel {
+  const modelId = `${provider}/${id}`
+  const label = short && name !== id ? name : `${provider}/${name}`
+  return { modelId, name: label === modelId ? `${id} (${provider})` : label, description: modelId }
 }
 
 async function getModelState(
@@ -1552,9 +1549,15 @@ async function getModelState(
   availableModels: AdvertisedModel[]
   currentModelId: string
 } | null> {
-  // Ask pi for available models.
-  let availableModels: AdvertisedModel[] = []
+  const candidates: { provider: string; id: string; name: string }[] = []
+  const nameCounts = new Map<string, number>()
+  function addModel(provider: string, id: string, rawName: unknown) {
+    const name = String(rawName ?? '').trim() || id
+    candidates.push({ provider, id, name })
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+  }
 
+  // Ask pi for available models.
   const data =
     pre?.availableModels ??
     (await (async () => {
@@ -1565,15 +1568,11 @@ async function getModelState(
       }
     })())
 
-  const models: any[] = Array.isArray(data?.models) ? data.models : []
-  availableModels = models
-    .map(m => {
-      const provider = String(m?.provider ?? '').trim()
-      const id = String(m?.id ?? '').trim()
-      if (!provider || !id) return null
-      return advertisedModel(provider, id, m?.name)
-    })
-    .filter(Boolean) as AdvertisedModel[]
+  for (const m of Array.isArray(data?.models) ? data.models : []) {
+    const provider = String(m?.provider ?? '').trim()
+    const id = String(m?.id ?? '').trim()
+    if (provider && id) addModel(provider, id, m?.name)
+  }
 
   // Ask pi what model is currently active.
   let currentModelId: string | null = null
@@ -1590,17 +1589,22 @@ async function getModelState(
 
   const model = state?.model
   if (model && typeof model === 'object') {
-    const provider = String((model as any).provider ?? '').trim()
-    const id = String((model as any).id ?? '').trim()
+    const provider = String(model.provider ?? '').trim()
+    const id = String(model.id ?? '').trim()
     if (provider && id) {
       currentModelId = `${provider}/${id}`
-      if (!availableModels.some(m => m.modelId === currentModelId)) {
-        availableModels.push(advertisedModel(provider, id, (model as any).name))
+      if (!candidates.some(m => `${m.provider}/${m.id}` === currentModelId)) {
+        addModel(provider, id, model.name)
       }
     }
   }
 
-  if (!availableModels.length && !currentModelId) return null
+  if (!candidates.length) return null
+
+  const singleProvider = candidates.every(m => m.provider === candidates[0].provider)
+  const availableModels = candidates.map(({ provider, id, name }) =>
+    advertisedModel(provider, id, name, singleProvider && nameCounts.get(name) === 1)
+  )
 
   // Fallback if current model is unknown: use first in list.
   if (!currentModelId) currentModelId = availableModels[0]?.modelId ?? 'default'

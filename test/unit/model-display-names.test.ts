@@ -20,7 +20,9 @@ class FakeSessions {
   }
 }
 
-async function advertisedModels(models: any[], current: { provider: string; id: string }) {
+type Model = { provider: string; id: string; name?: string }
+
+async function advertisedModels(models: Model[], current: Model) {
   const realSetTimeout = globalThis.setTimeout
   ;(globalThis as any).setTimeout = () => 0 as any
   try {
@@ -46,11 +48,40 @@ async function advertisedModels(models: any[], current: { provider: string; id: 
     ;(agent as any).sessions = new FakeSessions(session) as any
     const result = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
     const option = result.configOptions?.find(o => o.id === 'model') as any
-    return { models: result.models!, options: option.options as { value: string; name: string }[] }
+    return { models: result.models!, options: option.options as { value: string; name: string; description: string }[] }
   } finally {
     ;(globalThis as any).setTimeout = realSetTimeout
   }
 }
+
+test('single provider exposes full model ID on hover', async () => {
+  const model = { provider: 'openrouter', id: 'moonshotai/kimi-k3', name: 'Kimi K3' }
+  const { models, options } = await advertisedModels([model], model)
+
+  const value = 'openrouter/moonshotai/kimi-k3'
+  assert.deepEqual(options, [{ value, name: 'Kimi K3', description: value }])
+  assert.deepEqual(models.availableModels, [{ modelId: value, name: 'Kimi K3', description: value }])
+})
+
+test('single provider shortens only unique names that differ from the full ID', async () => {
+  const provider = 'local/router'
+  const { options } = await advertisedModels(
+    [
+      { provider, id: 'a', name: 'Shared' },
+      { provider, id: 'b', name: 'Shared' },
+      { provider, id: 'c', name: 'local/router/c' },
+      { provider, id: 'd', name: 'Unique' },
+      { provider, id: 'e' }
+    ],
+    { provider, id: 'a' }
+  )
+
+  assert.deepEqual(
+    options.map(o => o.name),
+    ['local/router/Shared', 'local/router/Shared', 'c (local/router)', 'Unique', 'e (local/router)']
+  )
+  assert.notEqual(options[0].description, options[1].description)
+})
 
 // Some ACP clients (JetBrains IDEs) reject the whole model selector when any item's
 // display name is blank or identical to its value, or when the current model is not listed.
@@ -66,10 +97,18 @@ test('model display names never equal their ids', async () => {
   )
 
   assert.deepEqual(options, [
-    { value: 'centralgui/deepseek-v4.1-flash', name: 'deepseek-v4.1-flash (centralgui)', description: null },
-    { value: 'centralgui/no-name', name: 'no-name (centralgui)', description: null },
-    { value: 'centralgui/blank-name', name: 'blank-name (centralgui)', description: null },
-    { value: 'anthropic/claude-sonnet-5-5', name: 'anthropic/Claude Sonnet 5.5', description: null }
+    {
+      value: 'centralgui/deepseek-v4.1-flash',
+      name: 'deepseek-v4.1-flash (centralgui)',
+      description: 'centralgui/deepseek-v4.1-flash'
+    },
+    { value: 'centralgui/no-name', name: 'no-name (centralgui)', description: 'centralgui/no-name' },
+    { value: 'centralgui/blank-name', name: 'blank-name (centralgui)', description: 'centralgui/blank-name' },
+    {
+      value: 'anthropic/claude-sonnet-5-5',
+      name: 'anthropic/Claude Sonnet 5.5',
+      description: 'anthropic/claude-sonnet-5-5'
+    }
   ])
   for (const o of options) {
     assert.notEqual(o.name.trim(), '')
