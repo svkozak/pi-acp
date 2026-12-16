@@ -1,7 +1,5 @@
 import {
   RequestError,
-  type Agent as ACPAgent,
-  type AgentSideConnection,
   type AuthenticateRequest,
   type CancelNotification,
   type CloseSessionRequest,
@@ -28,8 +26,9 @@ import {
   type DeleteSessionResponse,
   type ForkSessionRequest,
   type ForkSessionResponse
-} from '@agentclientprotocol/sdk'
+} from '@agentclientprotocol/sdk/unstable'
 import { getAuthMethods } from './auth.js'
+import type { AcpClient } from './connection.js'
 import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
@@ -55,7 +54,7 @@ import { maybeAuthRequiredError } from './auth-required.js'
 import { toPromptError } from './prompt-error.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
-import type { AvailableCommand } from '@agentclientprotocol/sdk'
+import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 import { join, dirname } from 'node:path'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
@@ -147,8 +146,8 @@ import { fileURLToPath } from 'node:url'
 
 const pkg = readNearestPackageJson(import.meta.url)
 
-export class PiAcpAgent implements ACPAgent {
-  private readonly conn: AgentSideConnection
+export class PiAcpAgent {
+  private readonly conn: AcpClient
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
@@ -165,7 +164,7 @@ export class PiAcpAgent implements ACPAgent {
   // Whether the client advertised form elicitation at initialize.
   private readonly clientFormElicitation: FormElicitationSupport = { enabled: false }
 
-  constructor(conn: AgentSideConnection, _config?: unknown) {
+  constructor(conn: AcpClient, _config?: unknown) {
     this.conn = conn
     void _config
   }
@@ -1612,7 +1611,7 @@ async function getModelState(
 }
 
 async function emitConfigOptionsUpdate(
-  conn: AgentSideConnection,
+  conn: AcpClient,
   sessionId: string,
   proc: PiRpcProcess
 ): Promise<SessionConfigOption[]> {

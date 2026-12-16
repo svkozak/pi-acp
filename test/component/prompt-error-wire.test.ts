@@ -1,7 +1,8 @@
 import test, { type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { AgentSideConnection, ClientSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
+import { client as createClientApp, methods, ndJsonStream } from '@agentclientprotocol/sdk/unstable'
 import { PiAcpAgent } from '../../src/acp/agent.js'
+import { connectPiAcpAgent } from '../../src/acp/connection.js'
 import { PiAcpSession, SessionManager } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess } from '../helpers/fakes.js'
@@ -19,24 +20,27 @@ function setup(t: TestContext, proc = new FakePiRpcProcess()) {
     }
   })
   const observer = new FakeAgentSideConnection()
-  const client = new ClientSideConnection(() => observer, ndJsonStream(clientToAgent.writable, agentToClient.readable))
-  new AgentSideConnection(
-    conn => {
-      const session = new PiAcpSession({
-        sessionId: 'errors',
-        cwd: process.cwd(),
-        mcpServers: [],
-        proc: proc as unknown as PiRpcProcess,
-        conn
-      })
-      t.after(() => session.dispose())
-      t.mock.method(SessionManager.prototype, 'maybeGet', () => session)
-      return new PiAcpAgent(conn)
-    },
-    ndJsonStream(agentToClient.writable, clientToAgent.readable)
-  )
+  const { agent } = createClientApp()
+    .onNotification(methods.client.session.update, ({ params }) => observer.sessionUpdate(params))
+    .connect(ndJsonStream(clientToAgent.writable, agentToClient.readable))
+  connectPiAcpAgent(ndJsonStream(agentToClient.writable, clientToAgent.readable), conn => {
+    const session = new PiAcpSession({
+      sessionId: 'errors',
+      cwd: process.cwd(),
+      mcpServers: [],
+      proc: proc as unknown as PiRpcProcess,
+      conn
+    })
+    t.after(() => session.dispose())
+    t.mock.method(SessionManager.prototype, 'maybeGet', () => session)
+    return new PiAcpAgent(conn)
+  })
 
-  const prompt = (text: string) => client.prompt({ sessionId: 'errors', prompt: [{ type: 'text', text }] })
+  const initialized = agent.request(methods.agent.initialize, { protocolVersion: 1 })
+  const prompt = async (text: string) => {
+    await initialized
+    return agent.request(methods.agent.session.prompt, { sessionId: 'errors', prompt: [{ type: 'text', text }] })
+  }
   const texts = () =>
     observer.updates.flatMap(({ update }) =>
       update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' ? [update.content.text] : []
