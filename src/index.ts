@@ -47,7 +47,9 @@ const output = new ReadableStream<Uint8Array>({
   }
 })
 
-const stream = ndJsonStream(input, output)
+// The SDK drops the connection on messages over 32 MiB by default, which a prompt with several
+// embedded images can exceed. The peer is the local client that launched us, so don't cap it.
+const stream = ndJsonStream(input, output, { maxMessageBytes: Number.MAX_SAFE_INTEGER })
 
 const { agent, connection } = connectPiAcpAgent(stream)
 
