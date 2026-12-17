@@ -1125,6 +1125,7 @@ export class PiAcpAgent {
               sessionId: session.sessionId,
               update: {
                 sessionUpdate: 'user_message_chunk',
+                messageId: crypto.randomUUID(),
                 content: { type: 'text', text }
               }
             })
@@ -1145,11 +1146,15 @@ export class PiAcpAgent {
               toolInputs.set(block.id, block.arguments)
             }
           }
-          for (const { sessionUpdate, text } of piAssistantReplayChunks(m?.content)) {
-            await this.conn.sessionUpdate({
-              sessionId: session.sessionId,
-              update: { sessionUpdate, content: { type: 'text', text } }
-            })
+          const replayChunks = piAssistantReplayChunks(m?.content)
+          if (replayChunks.length > 0) {
+            const replayMessageId = crypto.randomUUID()
+            for (const { sessionUpdate, text } of replayChunks) {
+              await this.conn.sessionUpdate({
+                sessionId: session.sessionId,
+                update: { sessionUpdate, messageId: replayMessageId, content: { type: 'text', text } }
+              })
+            }
           }
         }
 

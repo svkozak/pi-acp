@@ -401,7 +401,9 @@ export class PiAcpSession {
   private deltaBuffer: {
     sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk'
     text: string
+    messageId: string | undefined
   } | null = null
+  private assistantMessageId: string | undefined
   private deltaFlushTimer: ReturnType<typeof setTimeout> | null = null
 
   private static readonly deltaFlushMinMs = 100
@@ -713,20 +715,38 @@ export class PiAcpSession {
     if (!buffered) return
     this.emitImmediate({
       sessionUpdate: buffered.sessionUpdate,
+      ...(buffered.messageId ? { messageId: buffered.messageId } : {}),
       content: { type: 'text', text: buffered.text } satisfies ContentBlock
     })
   }
 
-  private emitDelta(sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk', text: string): void {
+  private currentAssistantMessageId(): string {
+    if (!this.assistantMessageId) this.assistantMessageId = crypto.randomUUID()
+    return this.assistantMessageId
+  }
+
+  private emitDelta(
+    sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk',
+    text: string,
+    messageId?: string
+  ): void {
     if (!text) return
-    if (this.deltaBuffer && this.deltaBuffer.sessionUpdate !== sessionUpdate) this.flushDeltaBuffer()
+    if (
+      this.deltaBuffer &&
+      (this.deltaBuffer.sessionUpdate !== sessionUpdate || this.deltaBuffer.messageId !== messageId)
+    )
+      this.flushDeltaBuffer()
     // An idle stream sends its first delta at once; deltas within the following window are batched.
     if (!this.deltaBuffer && !this.deltaFlushTimer && this.emitQueueDepth === 0) {
-      this.emitImmediate({ sessionUpdate, content: { type: 'text', text } satisfies ContentBlock })
+      this.emitImmediate({
+        sessionUpdate,
+        ...(messageId ? { messageId } : {}),
+        content: { type: 'text', text } satisfies ContentBlock
+      })
       this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs())
       return
     }
-    if (!this.deltaBuffer) this.deltaBuffer = { sessionUpdate, text: '' }
+    if (!this.deltaBuffer) this.deltaBuffer = { sessionUpdate, text: '', messageId }
     this.deltaBuffer.text += text
     if (this.deltaBuffer.text.length >= PiAcpSession.deltaFlushMaxChars) {
       this.flushDeltaBuffer()
@@ -910,7 +930,11 @@ export class PiAcpSession {
     this.heldAnswer = ''
     if (!text) return
     this.answerShown = true
-    this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+    this.emit({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: this.currentAssistantMessageId(),
+      content: { type: 'text', text }
+    })
   }
 
   private holdAnswer(): void {
@@ -987,10 +1011,12 @@ export class PiAcpSession {
       case 'message_start': {
         this.messageHasThinking = false
         this.answerShown = false
+        if ((ev as any).message?.role === 'assistant') this.assistantMessageId = undefined
         break
       }
 
       case 'message_end': {
+        if ((ev as any).message?.role === 'assistant') this.assistantMessageId = undefined
         this.usageVersion++
         void this.refreshContextUsage()
         const message = ev.message
@@ -1028,7 +1054,7 @@ export class PiAcpSession {
         if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
           if (this.answerShown || !this.messageHasThinking || this.answerHoldMs === 0) {
             this.answerShown = true
-            this.emitDelta('agent_message_chunk', ame.delta)
+            this.emitDelta('agent_message_chunk', ame.delta, this.currentAssistantMessageId())
           } else {
             if (!this.heldAnswer) {
               this.heldAnswerIndex = typeof ame.contentIndex === 'number' ? ame.contentIndex : undefined
@@ -1048,7 +1074,7 @@ export class PiAcpSession {
             this.heldAnswerIndex !== undefined &&
             ame.contentIndex > this.heldAnswerIndex
           if (newBlock) this.releaseAnswer()
-          this.emitDelta('agent_thought_chunk', ame.delta)
+          this.emitDelta('agent_thought_chunk', ame.delta, this.currentAssistantMessageId())
           // Late reasoning is still arriving: keep holding the answer.
           if (this.answerHoldTimer) this.holdAnswer()
           break
@@ -1412,10 +1438,13 @@ export class PiAcpSession {
       case 'agent_end': {
         // One low-level run ended. Pi may still retry, compact, or process a queued
         // continuation, so keep the ACP turn open until `agent_settled`.
+        // A message that never reported its end must not lend its id to the next run.
+        this.assistantMessageId = undefined
         break
       }
 
       case 'agent_settled': {
+        this.assistantMessageId = undefined
         this.failUnfinishedToolCalls()
         if (this.untrackedRun) {
           this.untrackedRun = false

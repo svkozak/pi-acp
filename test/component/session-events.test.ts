@@ -31,8 +31,11 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
-  assert.deepEqual(conn.updates[0]!.update, {
+  const update = conn.updates[0]!.update
+  assert.ok('messageId' in update && typeof update.messageId === 'string' && update.messageId.length > 0)
+  assert.deepEqual(update, {
     sessionUpdate: 'agent_message_chunk',
+    messageId: update.messageId,
     content: { type: 'text', text: 'hi' }
   })
 })
@@ -58,8 +61,11 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
-  assert.deepEqual(conn.updates[0]!.update, {
+  const update = conn.updates[0]!.update
+  assert.ok('messageId' in update && typeof update.messageId === 'string' && update.messageId.length > 0)
+  assert.deepEqual(update, {
     sessionUpdate: 'agent_thought_chunk',
+    messageId: update.messageId,
     content: { type: 'text', text: 'thinking...' }
   })
 })
@@ -77,6 +83,12 @@ test('PiAcpSession: sends the first delta at once and coalesces the burst that f
 
   await afterDeltaWindow()
   assert.deepEqual(chunkTexts(conn), ['one', ' two three'])
+  const chunkIds = conn.updates.map(({ update }) =>
+    update.sessionUpdate === 'agent_message_chunk' ? update.messageId : undefined
+  )
+  assert.equal(chunkIds.length, 2)
+  assert.ok(chunkIds.every(id => typeof id === 'string' && id.length > 0))
+  assert.equal(chunkIds[0], chunkIds[1], 'a coalesced burst keeps the message id captured at its first delta')
 })
 
 test('PiAcpSession: batches deltas while slow ACP delivery applies backpressure', async () => {
@@ -187,6 +199,16 @@ test('PiAcpSession: releases held answer text at message end and holds again in 
   await new Promise(r => setTimeout(r, 0))
 
   assert.deepEqual(chunkBlocks(conn), ['thought:a', 'text:first', 'thought:b late', 'text:second'])
+  const ids = conn.updates.flatMap(({ update }) =>
+    update.sessionUpdate === 'agent_thought_chunk' || update.sessionUpdate === 'agent_message_chunk'
+      ? [update.messageId]
+      : []
+  )
+  assert.equal(ids.length, 4)
+  assert.ok(ids.every(id => typeof id === 'string' && id.length > 0))
+  assert.equal(ids[0], ids[1], 'held answer text keeps its message id')
+  assert.equal(ids[2], ids[3])
+  assert.notEqual(ids[1], ids[2], 'the next assistant message gets a new id')
 })
 
 test('PiAcpSession: a new thinking block after the held answer text releases it first', async t => {
@@ -885,17 +907,112 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
 
   await afterDeltaWindow()
 
+  const first = conn.updates[0]!.update
+  assert.ok('messageId' in first && typeof first.messageId === 'string' && first.messageId.length > 0)
+  const messageId = first.messageId
   assert.deepEqual(
     conn.updates.map(u => u.update),
     [
-      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'before ' } },
+      { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text: 'before ' } },
       {
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: 'Retrying (attempt 1/2, waiting 2s)...' }
       },
-      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'after' } }
+      { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text: 'after' } }
     ]
   )
+})
+
+test('PiAcpSession: a retried attempt gets its own messageId', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit(assistantStart)
+  proc.emit(text('first attempt'))
+  proc.emit(assistantEnd)
+  proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 2000 } as any)
+  proc.emit(assistantStart)
+  proc.emit(text('second attempt'))
+  proc.emit(assistantEnd)
+  proc.emit({ type: 'auto_retry_end', success: true } as any)
+  await afterDeltaWindow()
+
+  const chunks = conn.updates.flatMap(({ update }) =>
+    update.sessionUpdate === 'agent_message_chunk' && update.messageId ? [update] : []
+  )
+  assert.deepEqual(
+    chunks.map(c => (c.content.type === 'text' ? c.content.text : '')),
+    ['first attempt', 'second attempt']
+  )
+  const ids = chunks.map(c => c.messageId)
+  assert.ok(ids.every(id => typeof id === 'string' && id.length > 0))
+  assert.notEqual(ids[0], ids[1], 'the retry is a new assistant message')
+})
+
+test('PiAcpSession: a queued prompt after run settlement gets a new messageId', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = newSession(conn, proc)
+
+  const first = session.prompt('one')
+  const second = session.prompt('two')
+  // Delta-only message events: both message boundaries are missing, so only
+  // the run settlement separates the two prompts.
+  proc.emit(text('first reply'))
+  proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await first, 'end_turn')
+  proc.emit({ type: 'agent_start' })
+  proc.emit(text('second reply'))
+  proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await second, 'end_turn')
+  await afterDeltaWindow()
+
+  const chunks = conn.updates.flatMap(({ update }) =>
+    update.sessionUpdate === 'agent_message_chunk' && update.messageId ? [update] : []
+  )
+  assert.deepEqual(
+    chunks.map(c => (c.content.type === 'text' ? c.content.text : '')),
+    ['first reply', 'second reply']
+  )
+  const ids = chunks.map(c => c.messageId)
+  assert.ok(ids.every(id => typeof id === 'string' && id.length > 0))
+  assert.notEqual(ids[0], ids[1], 'run settlement must not leak the previous message id into the next turn')
+})
+
+test('PiAcpSession: shares one messageId across thinking and text of a message, new id for the next one', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn)
+  })
+
+  proc.emit({ type: 'message_start', message: { role: 'assistant' } })
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: 'think' }
+  })
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'answer' } })
+  proc.emit({ type: 'message_end', message: { role: 'assistant' } })
+  proc.emit({ type: 'message_start', message: { role: 'assistant' } })
+  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'next' } })
+  proc.emit({ type: 'message_end', message: { role: 'assistant' } })
+
+  await afterDeltaWindow()
+
+  const updates = conn.updates.map(u => u.update as { messageId?: string; sessionUpdate: string })
+  assert.equal(updates.length, 3)
+  assert.ok(updates.every(u => typeof u.messageId === 'string' && u.messageId.length > 0))
+  assert.equal(updates[0]!.messageId, updates[1]!.messageId, 'thinking and text belong to the same message')
+  assert.notEqual(updates[1]!.messageId, updates[2]!.messageId, 'a new assistant message gets a new id')
 })
 
 test('PiAcpSession: waits for streamed tool paths to complete before emitting locations', async () => {
