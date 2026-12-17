@@ -1779,10 +1779,14 @@ async function buildUpdateNotice(installed: string): Promise<string | null> {
     if (!latest || !isSemver(latest)) return null
     if (compareSemver(latest, installed) <= 0) return null
 
-    return `New version available: v${latest} (installed v${installed}). Run: \`npm i -g @earendil-works/pi-coding-agent\``
+    return formatUpdateNotice(latest, installed)
   } catch {
     return null
   }
+}
+
+export function formatUpdateNotice(latest: string, installed: string): string {
+  return `New version available: v${latest} (installed v${installed}). Run: \`pi update\``
 }
 
 type StartupItem = { text: string; children?: string[] }
