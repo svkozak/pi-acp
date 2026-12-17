@@ -1,4 +1,4 @@
-import { RequestError } from '@agentclientprotocol/sdk'
+import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import { getAuthMethods } from './auth.js'
 
 const FALLBACK = 'The agent could not complete the request. No error details were provided.'

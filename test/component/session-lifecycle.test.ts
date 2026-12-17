@@ -208,13 +208,16 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     const message = JSON.parse(line)
     if (typeof message.id === 'number') pending.get(message.id)?.(message)
   })
-  for (const id of [1, 2]) {
+  const request = async (id: number, method: string, params: Record<string, unknown>) => {
     const response = new Promise<Record<string, unknown>>(resolve => pending.set(id, resolve))
-    adapter.stdin.write(
-      JSON.stringify({ jsonrpc: '2.0', id, method: 'session/new', params: { cwd: root, mcpServers: [] } }) + '\n'
-    )
+    adapter.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
     const message = await response
     assert.equal(message.error, undefined)
+    return message
+  }
+  await request(0, 'initialize', { protocolVersion: 1 })
+  for (const id of [1, 2]) {
+    const message = await request(id, 'session/new', { cwd: root, mcpServers: [] })
     pids.push(Number((message.result as { sessionId: string }).sessionId))
   }
   const closed = new Promise<void>(resolve => adapter.once('exit', () => resolve()))

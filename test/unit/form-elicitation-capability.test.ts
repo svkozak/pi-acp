@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { InitializeRequest } from '@agentclientprotocol/sdk'
+import type { InitializeRequest } from '@agentclientprotocol/sdk/unstable'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import type { FormElicitationSupport } from '../../src/acp/extension-ui-form.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'

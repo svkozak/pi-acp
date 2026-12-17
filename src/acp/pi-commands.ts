@@ -1,4 +1,4 @@
-import type { AvailableCommand } from '@agentclientprotocol/sdk'
+import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 
 /** A command from pi's `get_commands`: an extension command, a prompt template, or a skill. */
 export type PiCommand = {

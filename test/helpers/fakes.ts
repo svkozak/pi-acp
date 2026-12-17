@@ -1,7 +1,8 @@
-import type { AgentSideConnection, CreateElicitationRequest, CreateElicitationResponse } from '@agentclientprotocol/sdk'
+import type { CreateElicitationRequest, CreateElicitationResponse } from '@agentclientprotocol/sdk/unstable'
+import type { AcpClient } from '../../src/acp/connection.js'
 import type { PiRpcEvent, PiSessionStats } from '../../src/pi-rpc/process.js'
 
-type SessionUpdateMsg = Parameters<AgentSideConnection['sessionUpdate']>[0]
+type SessionUpdateMsg = Parameters<AcpClient['sessionUpdate']>[0]
 
 export class FakeAgentSideConnection {
   readonly updates: SessionUpdateMsg[] = []
@@ -12,10 +13,10 @@ export class FakeAgentSideConnection {
   }
 
   readonly elicitationRequests: CreateElicitationRequest[] = []
-  /** What `unstable_createElicitation` resolves with; an Error is thrown instead. */
+  /** What `createElicitation` resolves with; an Error is thrown instead. */
   nextElicitationResponse: CreateElicitationResponse | Error = { action: 'cancel' }
 
-  async unstable_createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
+  async createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
     this.elicitationRequests.push(params)
     if (this.nextElicitationResponse instanceof Error) throw this.nextElicitationResponse
     return this.nextElicitationResponse
@@ -105,7 +106,7 @@ export class FakePiRpcProcess {
   }
 }
 
-export function asAgentConn(conn: FakeAgentSideConnection): AgentSideConnection {
+export function asAgentConn(conn: FakeAgentSideConnection): AcpClient {
   // We only implement the method(s) used by PiAcpSession in tests.
-  return conn as unknown as AgentSideConnection
+  return conn as unknown as AcpClient
 }

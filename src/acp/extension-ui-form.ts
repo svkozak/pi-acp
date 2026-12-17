@@ -1,4 +1,4 @@
-import type { CreateElicitationRequest } from '@agentclientprotocol/sdk'
+import type { CreateElicitationRequest, ElicitationFormMode } from '@agentclientprotocol/sdk/unstable'
 
 /** Whether the client renders form elicitation. Shared by all sessions, so one -32601 turns it off. */
 export type FormElicitationSupport = { enabled: boolean }
@@ -42,7 +42,7 @@ export function buildExtensionUiForm(
       type: 'object',
       properties,
       ...(required ? { required: [FIELD] } : {})
-    }) as Extract<CreateElicitationRequest, { mode: 'form' }>['requestedSchema']
+    }) as ElicitationFormMode['requestedSchema']
 
   if (method === 'select') {
     const options = Array.isArray(ev.options) ? ev.options.map(o => String(o)) : []

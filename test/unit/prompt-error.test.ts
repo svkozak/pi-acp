@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { RequestError } from '@agentclientprotocol/sdk'
+import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import { toPromptError } from '../../src/acp/prompt-error.js'
 import { getAuthMethods } from '../../src/acp/auth.js'
 

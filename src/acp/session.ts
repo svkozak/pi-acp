@@ -1,5 +1,4 @@
 import type {
-  AgentSideConnection,
   ContentBlock,
   McpServer,
   PermissionOption,
@@ -7,8 +6,9 @@ import type {
   ToolCallContent,
   ToolCallLocation,
   ToolKind
-} from '@agentclientprotocol/sdk'
-import { RequestError } from '@agentclientprotocol/sdk'
+} from '@agentclientprotocol/sdk/unstable'
+import { RequestError } from '@agentclientprotocol/sdk/unstable'
+import type { AcpClient } from './connection.js'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
@@ -38,7 +38,7 @@ import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi
 type SessionCreateParams = {
   cwd: string
   mcpServers: McpServer[]
-  conn: AgentSideConnection
+  conn: AcpClient
   piCommand?: string
   formElicitation?: FormElicitationSupport
 }
@@ -64,7 +64,7 @@ type QueuedTurn = {
   reject: (err: unknown) => void
 }
 
-type PermissionResponse = Awaited<ReturnType<AgentSideConnection['requestPermission']>>
+type PermissionResponse = Awaited<ReturnType<AcpClient['requestPermission']>>
 
 const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
   { optionId: 'yes', name: 'Yes', kind: 'allow_once' },
@@ -349,7 +349,7 @@ export class PiAcpSession {
   private titleUpdateQueue: Promise<void> = Promise.resolve()
 
   readonly proc: PiRpcProcess
-  private readonly conn: AgentSideConnection
+  private readonly conn: AcpClient
 
   private readonly formElicitation: FormElicitationSupport
 
@@ -431,7 +431,7 @@ export class PiAcpSession {
     cwd: string
     mcpServers: McpServer[]
     proc: PiRpcProcess
-    conn: AgentSideConnection
+    conn: AcpClient
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean
@@ -1537,9 +1537,9 @@ export class PiAcpSession {
     }
 
     await this.flushEmits()
-    let res: Awaited<ReturnType<AgentSideConnection['unstable_createElicitation']>>
+    let res: Awaited<ReturnType<AcpClient['createElicitation']>>
     try {
-      res = await this.conn.unstable_createElicitation(form.request)
+      res = await this.conn.createElicitation(form.request)
     } catch (e) {
       if (e instanceof RequestError && e.code === METHOD_NOT_FOUND) {
         // -32601 means this client can't do forms after all; stop asking in every session.
@@ -1550,7 +1550,9 @@ export class PiAcpSession {
       return false
     }
 
-    const answer = res.action === 'accept' ? form.answer(res.content) : null
+    // Not `CreateElicitationResponse.isAccept`: it rejects null field values, which `answer` reads as empty.
+    const answer =
+      res.action === 'accept' ? form.answer(res.content as Record<string, unknown> | null | undefined) : null
     await this.proc.sendExtensionUiResponse(answer ? { id, ...answer } : { id, cancelled: true })
     if (!answer) return false
     if ('confirmed' in answer) return answer.confirmed

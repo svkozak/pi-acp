@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { RequestError, type CreateElicitationRequest, type SessionUpdate } from '@agentclientprotocol/sdk'
+import { RequestError, CreateElicitationRequest, type SessionUpdate } from '@agentclientprotocol/sdk/unstable'
 import type { FormElicitationSupport } from '../../src/acp/extension-ui-form.js'
 import { PiAcpSession } from '../../src/acp/session.js'
 import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
@@ -24,8 +24,8 @@ function setup(formElicitation: FormElicitationSupport = { enabled: true }, opts
 const tick = () => new Promise(r => setTimeout(r, 0))
 
 function field(request: CreateElicitationRequest | undefined) {
-  assert.equal(request?.mode, 'form')
-  return request.mode === 'form' ? request.requestedSchema.properties?.value : undefined
+  assert.ok(request && CreateElicitationRequest.isForm(request))
+  return request.requestedSchema.properties?.value
 }
 
 function toolCallStatuses(conn: FakeAgentSideConnection, toolCallId: string) {
