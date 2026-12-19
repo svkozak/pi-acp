@@ -1169,7 +1169,7 @@ export class PiAcpAgent {
                 toolCallId,
                 title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
                 kind: 'execute',
-                status: isError ? 'failed' : 'completed',
+                status: 'in_progress',
                 rawInput: toolInput ?? null,
                 content: bashTerminalContent(toolCallId),
                 _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
@@ -1199,7 +1199,7 @@ export class PiAcpAgent {
               toolCallId,
               title: toolName,
               kind: toToolKind(toolName),
-              status: isError ? 'failed' : 'completed',
+              status: 'in_progress',
               locations: toToolCallLocations(toolName, toolInput, params.cwd),
               rawInput: toolInput ?? null,
               rawOutput: m

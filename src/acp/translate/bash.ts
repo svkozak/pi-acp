@@ -11,6 +11,7 @@ type BashCommandRecord = {
 }
 
 type BashResultRecord = {
+  structuredContent?: { exit_code?: unknown }
   content?: unknown
   details?: unknown
   stdout?: unknown
@@ -71,6 +72,8 @@ export function bashResultText(result: unknown): string {
 
 export function bashExitCode(result: unknown, isError: boolean): number {
   const record = result as BashResultRecord | null | undefined
+  const structuredExitCode = record?.structuredContent?.exit_code
+  if (typeof structuredExitCode === 'number') return structuredExitCode
   const details = record?.details as BashResultRecord | null | undefined
   const exitCode = details?.exitCode ?? record?.exitCode ?? details?.code ?? record?.code
   return typeof exitCode === 'number' ? exitCode : isError ? 1 : 0
