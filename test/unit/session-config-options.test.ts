@@ -448,3 +448,36 @@ test('PiAcpAgent: setSessionConfigOption switches to the current model when the 
   } as any)
   assert.deepEqual(setModelCalls, [{ provider: 'http://localhost:8000', modelId: 'qwen3-27b' }])
 })
+
+test('PiAcpAgent: setSessionConfigOption accepts mode as the id of the thinking level', async () => {
+  const conn = new FakeAgentSideConnection()
+  const state = { thinkingLevel: 'medium', model: { provider: 'test', id: 'alpha' } }
+
+  const session = {
+    sessionId: 's1',
+    cwd: process.cwd(),
+    proc: {
+      async getAvailableThinkingLevels() {
+        return ['off', 'medium', 'max']
+      },
+      async getAvailableModels() {
+        return { models: [{ provider: 'test', id: 'alpha', name: 'Alpha' }] }
+      },
+      async getState() {
+        return state
+      },
+      async setThinkingLevel(level: string) {
+        state.thinkingLevel = level
+      }
+    }
+  }
+
+  const agent = new PiAcpAgent(asAgentConn(conn), {} as any)
+  ;(agent as any).sessions = new FakeSessions(session) as any
+
+  // JetBrains Air looks for a "mode" option and sends that id when it finds none.
+  const result = await agent.setSessionConfigOption({ sessionId: 's1', configId: 'mode', value: 'max' } as any)
+
+  assert.equal(state.thinkingLevel, 'max')
+  assert.equal(result.configOptions.find(option => option.id === 'thought_level')?.currentValue, 'max')
+})
