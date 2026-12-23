@@ -68,6 +68,8 @@ type AdvertisedModel = {
 
 const MODEL_CONFIG_ID = 'model'
 const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
+// JetBrains Air sends this id when no option has category "mode".
+const THOUGHT_LEVEL_CONFIG_ID_ALIAS = 'mode'
 
 // pi's terminal trims input before looking for a command; its RPC prompt and steer do not.
 function commandText(message: string): string {
@@ -1402,7 +1404,7 @@ export class PiAcpAgent {
     if (configId === MODEL_CONFIG_ID) {
       await setSessionModel(session.proc, params.value)
       modelChanged = true
-    } else if (configId === THOUGHT_LEVEL_CONFIG_ID) {
+    } else if (configId === THOUGHT_LEVEL_CONFIG_ID || configId === THOUGHT_LEVEL_CONFIG_ID_ALIAS) {
       if (params.value.length === 0) {
         throw RequestError.invalidParams('Expected nonempty thinking level')
       }
