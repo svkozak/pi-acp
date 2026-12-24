@@ -173,6 +173,8 @@ The startup info likewise lists the skills and prompt templates pi actually load
 
 ## Mid-turn steering
 
+An optional [team relay example](examples/team-relay/README.md) demonstrates client-side coordination between two independent Pi agents using a Pi extension tool and ACP steering.
+
 pi-acp implements the pre-standard `_session/steering` extension method (see
 [agent-client-protocol#1261](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261))
 and advertises it as `_meta.steering.supported` on `initialize`. While a turn is running, the
