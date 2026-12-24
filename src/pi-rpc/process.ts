@@ -127,11 +127,21 @@ type SpawnParams = {
   cwd: string
   /** Optional override for `pi` executable name/path */
   piCommand?: string
+  /** How long pi may take to answer its first request, which it does once extensions have started. */
+  startupTimeoutMs?: number
   /** If set, pi will persist the session to this exact file (via `--session <path>`). */
   sessionPath?: string
   /** If set, pi copies this session file into a new session with the given id (`--fork --session-id`). */
   fork?: { sessionPath: string; sessionId: string }
 }
+
+const STARTUP_TIMEOUT_MS = 60_000
+
+// Not yet part of a session, so nothing else stops them if the adapter exits.
+const startingProcesses = new Set<PiRpcProcess>()
+process.on('exit', () => {
+  for (const proc of startingProcesses) proc.dispose()
+})
 
 export class PiRpcProcess {
   private readonly child: ChildProcessWithoutNullStreams
@@ -270,7 +280,8 @@ export class PiRpcProcess {
     const child = start(cmd, args, {
       cwd: params.cwd,
       stdio: 'pipe',
-      env: process.env
+      env: process.env,
+      windowsHide: true
     }) as ChildProcessWithoutNullStreams
 
     // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a
@@ -308,6 +319,14 @@ export class PiRpcProcess {
 
     const proc = new PiRpcProcess(child)
 
+    const startupTimeoutMs = params.startupTimeoutMs ?? STARTUP_TIMEOUT_MS
+    let timedOut = false
+    const startupTimer = setTimeout(() => {
+      timedOut = true
+      proc.dispose()
+    }, startupTimeoutMs)
+    startingProcesses.add(proc)
+
     // Best-effort handshake.
     // Important: pi may emit a get_state response pointing at a sessionFile in a directory
     // that is created lazily. Create the parent dir up-front to avoid later parse errors
@@ -321,7 +340,15 @@ export class PiRpcProcess {
         mkdirSync(dirname(sessionFile), { recursive: true })
       }
     } catch {
-      // ignore for now
+      // Other failures reach the caller through its next request, which can tell if sign-in is needed.
+      if (timedOut) {
+        throw new PiRpcSpawnError(
+          `pi did not finish starting within ${startupTimeoutMs / 1000} seconds. An extension may be stuck.`
+        )
+      }
+    } finally {
+      clearTimeout(startupTimer)
+      startingProcesses.delete(proc)
     }
 
     return proc
