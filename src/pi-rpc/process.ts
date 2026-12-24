@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import crossSpawn from 'cross-spawn'
-import { getPiCommand, piNotFoundMessage, resolvePiCommand, shouldUseShellForPiCommand } from './command.js'
+import { getPiCommand, piNotFoundMessage, resolvePiInvocation } from './command.js'
 
 export class PiRpcSpawnError extends Error {
   /** Underlying spawn error code, e.g. ENOENT, EACCES */
@@ -127,6 +127,8 @@ type SpawnParams = {
   cwd: string
   /** Optional override for `pi` executable name/path */
   piCommand?: string
+  /** Bound the initial RPC handshake; configurable for tests and slow hosts. */
+  startupTimeoutMs?: number
   /** If set, pi will persist the session to this exact file (via `--session <path>`). */
   sessionPath?: string
   /** If set, pi copies this session file into a new session with the given id (`--fork --session-id`). */
@@ -254,23 +256,25 @@ export class PiRpcProcess {
   static async spawn(params: SpawnParams): Promise<PiRpcProcess> {
     // On Windows, npm commonly creates pi.cmd / pi.bat launcher scripts.
     const requested = getPiCommand(params.piCommand)
-    const cmd = resolvePiCommand(requested)
-    if (!cmd) throw new PiRpcSpawnError(piNotFoundMessage(requested), { code: 'ENOENT' })
+    const invocation = resolvePiInvocation(params.piCommand)
+    if (!invocation) throw new PiRpcSpawnError(piNotFoundMessage(requested), { code: 'ENOENT' })
+    const cmd = invocation.command
 
     // Speed/robustness for ACP:
     // - themes are irrelevant in rpc mode and can be noisy/slow to load.
     // Keep extensions + prompt templates enabled because ACP users may rely on them
     // (e.g. MCP extensions, prompt templates for workflows).
-    const args = ['--mode', 'rpc', '--no-themes']
+    const args = [...invocation.args, '--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
     if (params.fork) args.push('--fork', params.fork.sessionPath, '--session-id', params.fork.sessionId)
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
-    const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
+    const start = invocation.shell ? crossSpawn : spawn
     const child = start(cmd, args, {
       cwd: params.cwd,
       stdio: 'pipe',
-      env: process.env
+      env: invocation.env,
+      windowsHide: true
     }) as ChildProcessWithoutNullStreams
 
     // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a
@@ -308,12 +312,18 @@ export class PiRpcProcess {
 
     const proc = new PiRpcProcess(child)
 
-    // Best-effort handshake.
+    // A failed startup handshake is not a usable RPC session.
     // Important: pi may emit a get_state response pointing at a sessionFile in a directory
     // that is created lazily. Create the parent dir up-front to avoid later parse errors
     // when we call commands like export_html.
+    let state: { sessionFile?: unknown } | null
     try {
-      const state = (await proc.getState()) as any
+      state = (await proc.getState(params.startupTimeoutMs ?? 10_000)) as typeof state
+    } catch (error) {
+      proc.dispose()
+      throw new PiRpcSpawnError('Pi startup handshake failed: ' + String(error), { cause: error })
+    }
+    try {
       const sessionFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
       if (sessionFile) {
         const { mkdirSync } = await import('node:fs')
@@ -403,8 +413,8 @@ export class PiRpcProcess {
     if (!res.success) throw new Error(`pi abort failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
 
-  async getState(): Promise<unknown> {
-    const res = await this.request({ type: 'get_state' })
+  async getState(timeoutMs?: number): Promise<unknown> {
+    const res = await this.request({ type: 'get_state' }, { timeoutMs })
     if (!res.success) throw new Error(`pi get_state failed: ${res.error ?? JSON.stringify(res.data)}`)
     return res.data
   }
@@ -552,6 +562,8 @@ export class PiRpcProcess {
 
   private writeLine(line: string): Promise<void> {
     if (this.terminalError) return Promise.reject(this.terminalError)
+    if (this.child.stdin.destroyed || !this.child.stdin.writable)
+      return Promise.reject(new Error('Pi RPC input stream is closed'))
     return new Promise<void>((resolve, reject) => {
       try {
         this.child.stdin.write(line, error => {

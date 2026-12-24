@@ -134,3 +134,26 @@ test('PiRpcProcess: responses with unknown ids are dropped while real events are
 
   assert.deepEqual(events, [{ type: 'agent_start' }])
 })
+
+test('PiRpcProcess: get_state timeout rejects and clears pending request', async () => {
+  const { child } = makeFakeChild()
+  const proc = makeProcess(child)
+  const keepAlive = setTimeout(() => {}, 50)
+  try {
+    await assert.rejects(proc.getState(5), /pi get_state timed out after 5ms/)
+    assert.equal(pendingSize(proc), 0)
+  } finally {
+    clearTimeout(keepAlive)
+    proc.dispose()
+  }
+})
+
+test('PiRpcProcess: closed stdin rejects without writing or leaving a pending request', async () => {
+  const { child, written } = makeFakeChild()
+  const proc = makeProcess(child)
+  child.stdin.destroy()
+  await assert.rejects(proc.getState(), /input stream is closed/)
+  assert.equal(written.length, 0)
+  assert.equal(pendingSize(proc), 0)
+  proc.dispose()
+})

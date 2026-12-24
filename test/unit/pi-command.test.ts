@@ -3,7 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../../src/pi-rpc/command.js'
+import {
+  defaultPiCommand,
+  resolvePiCommand,
+  resolvePiInvocation,
+  shouldUseShellForPiCommand
+} from '../../src/pi-rpc/command.js'
 
 test('defaultPiCommand: uses pi.cmd on Windows and pi elsewhere', () => {
   const originalPlatform = process.platform
@@ -85,4 +90,32 @@ test('resolvePiCommand: leaves commands with a path, and other platforms, unchan
 
   asPlatform(t, 'linux')
   assert.equal(resolvePiCommand('pi', { PATH: '' }), 'pi')
+})
+
+test('resolvePiInvocation: uses native argv for the managed Windows launcher selected on PATH', t => {
+  const { root, bin } = launcherDirs(t)
+  asPlatform(t, 'win32')
+  const install = join(root, 'install')
+  const pkg = join(install, 'releases', '1.2.3', 'node_modules', '@earendil-works', 'pi-coding-agent')
+  mkdirSync(pkg, { recursive: true })
+  writeFileSync(join(bin, 'pi-launcher.js'), '')
+  writeFileSync(join(install, 'current-version'), '1.2.3')
+  writeFileSync(join(pkg, 'package.json'), JSON.stringify({ bin: { pi: 'cli.cjs' } }))
+  writeFileSync(join(pkg, 'cli.cjs'), '')
+  const env = { PATH: bin, PATHEXT: '.CMD' }
+  const actual = resolvePiInvocation(undefined, env)
+  assert.deepEqual(actual, {
+    command: process.execPath,
+    args: [join(pkg, 'cli.cjs')],
+    env: { ...env, PI_MANAGED_INSTALL_ROOT: install },
+    shell: false
+  })
+  // Explicit overrides are still honored.
+  assert.equal(resolvePiInvocation(join(bin, 'pi.cmd'), env)?.shell, true)
+  const other = join(root, 'other')
+  mkdirSync(other)
+  writeFileSync(join(other, 'pi.cmd'), '')
+  assert.equal(resolvePiInvocation(undefined, { PATH: other + ';' + bin })?.command, join(other, 'pi.cmd'))
+  writeFileSync(join(install, 'current-version'), '..')
+  assert.equal(resolvePiInvocation(undefined, env)?.command, join(bin, 'pi.cmd'))
 })

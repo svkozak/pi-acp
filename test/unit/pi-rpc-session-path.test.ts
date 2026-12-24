@@ -90,3 +90,42 @@ test(
     }
   }
 )
+
+test(
+  'managed Windows Pi starts with native argv and fails a nonresponsive startup handshake',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pi-acp managed & 100% '))
+    const oldPath = process.env.PATH
+    const bin = join(root, 'bin')
+    const install = join(root, 'install')
+    const pkg = join(install, 'releases', '1.2.3', 'node_modules', '@earendil-works', 'pi-coding-agent')
+    mkdirSync(bin, { recursive: true })
+    mkdirSync(pkg, { recursive: true })
+    writeFileSync(join(bin, 'pi.cmd'), '@echo off\r\nexit /b 1\r\n')
+    writeFileSync(join(bin, 'pi-launcher.js'), '')
+    writeFileSync(join(install, 'current-version'), '1.2.3')
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ bin: { pi: 'cli.cjs' } }))
+    const cli = join(pkg, 'cli.cjs')
+    process.env.PATH = bin + ';' + (oldPath ?? '')
+    try {
+      const fixture = writeFakePi(root)
+      writeFileSync(cli, 'require(' + JSON.stringify(fixture) + ')')
+      const sessionPath = join(root, 'session & (100%)!.jsonl')
+      const proc = await PiRpcProcess.spawn({ cwd: root, sessionPath })
+      proc.dispose()
+      assert.equal(readFileSync(sessionPath, 'utf8'), 'started\n')
+
+      // A process which stays alive without answering get_state must not hold session/new open.
+      writeFileSync(cli, 'process.stdin.resume(); setTimeout(() => process.exit(0), 1000)')
+      await assert.rejects(
+        PiRpcProcess.spawn({ cwd: root, startupTimeoutMs: 100 }),
+        /startup handshake failed.*timed out/
+      )
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH
+      else process.env.PATH = oldPath
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  }
+)

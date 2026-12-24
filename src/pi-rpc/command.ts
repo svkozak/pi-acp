@@ -1,6 +1,6 @@
-import { statSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { platform } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 
 export function defaultPiCommand(): string {
   return platform() === 'win32' ? 'pi.cmd' : 'pi'
@@ -50,4 +50,58 @@ export function resolvePiCommand(cmd: string, env: NodeJS.ProcessEnv = process.e
     }
   }
   return null
+}
+
+export type PiInvocation = {
+  command: string
+  args: string[]
+  env: NodeJS.ProcessEnv
+  shell: boolean
+}
+
+/**
+ * Preserve PATH-only resolution and explicit overrides. For the Windows managed
+ * launcher, invoke its active JS entry point directly so argv is not re-parsed by
+ * cmd.exe and cancellation owns the actual RPC process.
+ */
+export function resolvePiInvocation(override?: string, env: NodeJS.ProcessEnv = process.env): PiInvocation | null {
+  const command = resolvePiCommand(getPiCommand(override), env)
+  if (!command) return null
+
+  if (platform() === 'win32' && !override && basename(command).toLowerCase() === 'pi.cmd') {
+    const bin = dirname(command)
+    const installRoot = join(dirname(bin), 'install')
+    try {
+      if (basename(bin).toLowerCase() === 'bin' && statSync(join(bin, 'pi-launcher.js')).isFile()) {
+        const version = readFileSync(join(installRoot, 'current-version'), 'utf8').trim()
+        if (version && version !== '.' && version !== '..' && /^[0-9A-Za-z._+-]+$/.test(version)) {
+          const pkg = join(installRoot, 'releases', version, 'node_modules', '@earendil-works', 'pi-coding-agent')
+          const data = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8')) as { bin?: string | { pi?: string } }
+          const entry = typeof data.bin === 'string' ? data.bin : data.bin?.pi
+          if (entry) {
+            const path = resolve(pkg, entry)
+            const rel = relative(pkg, path)
+            if (
+              rel &&
+              rel !== '..' &&
+              !rel.startsWith('..\\') &&
+              !rel.startsWith('../') &&
+              !isAbsolute(rel) &&
+              statSync(path).isFile()
+            ) {
+              return {
+                command: process.execPath,
+                args: [path],
+                env: { ...env, PI_MANAGED_INSTALL_ROOT: installRoot },
+                shell: false
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Let the original launcher report a missing or invalid managed installation.
+    }
+  }
+  return { command, args: [], env, shell: shouldUseShellForPiCommand(command) }
 }
