@@ -1,15 +1,15 @@
 import { ndJsonStream } from '@agentclientprotocol/sdk/unstable'
 import { connectPiAcpAgent } from './acp/connection.js'
-import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
+import { getPiCommand, resolvePiInvocation } from './pi-rpc/command.js'
 // Terminal Auth entrypoint. The ACP client launches the agent with `--terminal-login`.
 if (process.argv.includes('--terminal-login')) {
   const { spawnSync } = await import('node:child_process')
   const { default: crossSpawn } = await import('cross-spawn')
   const requested = getPiCommand(process.env.PI_ACP_PI_COMMAND)
-  const cmd = resolvePiCommand(requested)
-  // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
-  const run = cmd && shouldUseShellForPiCommand(cmd) ? crossSpawn.sync : spawnSync
-  const res = cmd ? run(cmd, [], { stdio: 'inherit', env: process.env }) : null
+  const invocation = resolvePiInvocation(process.env.PI_ACP_PI_COMMAND)
+  const cmd = invocation?.command
+  const run = invocation?.shell ? crossSpawn.sync : spawnSync
+  const res = invocation ? run(invocation.command, invocation.args, { stdio: 'inherit', env: invocation.env }) : null
 
   if (!res || ((res as any).error && (res as any).error.code === 'ENOENT')) {
     process.stderr.write(

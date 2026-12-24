@@ -58,7 +58,7 @@ import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 import { join, dirname } from 'node:path'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
-import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
+import { resolvePiInvocation, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
 
 type AdvertisedModel = {
   modelId: string
@@ -1722,14 +1722,14 @@ export function isUpdateCheckEnabled(env: NodeJS.ProcessEnv = process.env): bool
 function runProbe(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; timeoutMs: number }
+  opts: { cwd?: string; timeoutMs: number; env?: NodeJS.ProcessEnv }
 ): Promise<{ stdout: string; stderr: string } | null> {
   return new Promise(resolve => {
     // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
     const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
     let child: ChildProcess
     try {
-      child = start(cmd, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      child = start(cmd, args, { cwd: opts.cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: opts.env })
     } catch {
       resolve(null)
       return
@@ -1757,9 +1757,13 @@ function runProbe(
 
 /** Version of the pi that sessions run (honoring PI_ACP_PI_COMMAND), or null if it can't be read. */
 async function getInstalledPiVersion(cwd: string): Promise<string | null> {
-  const cmd = resolvePiCommand(getPiCommand(process.env.PI_ACP_PI_COMMAND))
-  if (!cmd) return null
-  const res = await runProbe(cmd, ['--version'], { cwd, timeoutMs: PI_VERSION_TIMEOUT_MS })
+  const invocation = resolvePiInvocation(process.env.PI_ACP_PI_COMMAND)
+  if (!invocation) return null
+  const res = await runProbe(invocation.command, [...invocation.args, '--version'], {
+    cwd,
+    timeoutMs: PI_VERSION_TIMEOUT_MS,
+    env: invocation.env
+  })
   if (!res) return null
   const version = (res.stdout.trim() || res.stderr.trim()).replace(/^v/i, '')
   return version || null
