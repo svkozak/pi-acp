@@ -193,7 +193,7 @@ Other built-in commands:
 - **Commands** appear in the slash command menu with an optional arguments field.
 - **Tools** an extension registers show as tool calls, like pi's own tools.
 - **Messages** an extension sends with `display: true` appear in the chat, including ones sent at session start. `ctx.ui.notify` messages and extension errors appear in the chat too.
-- **Dialogs**: `ctx.ui.select` and `ctx.ui.confirm` open a permission-style prompt. `ctx.ui.input` and `ctx.ui.editor` are not supported yet and are cancelled with a message in the chat.
+- **Dialogs**: when the client advertises form elicitation (`elicitation/create`, form mode), `ctx.ui.input` and `ctx.ui.editor` open a text form (with placeholder and prefill), `ctx.ui.select` opens a single-choice form, and `ctx.ui.confirm` opens a boolean form. Without form elicitation, `ctx.ui.select` and `ctx.ui.confirm` fall back to a permission-style prompt and `ctx.ui.input`/`ctx.ui.editor` are cancelled with a message in the chat.
 - **Custom UI** (`ctx.ui.custom`, e.g. an interactive picker) is terminal-only: pi's RPC mode returns nothing, so the extension sees it as cancelled. Pass arguments instead when the command accepts them, e.g. `/review uncommitted` rather than `/review`.
 - **Status line, widgets, header, footer, terminal title and editor text** are ignored.
 - **Runs an extension starts itself** (e.g. `pi.sendUserMessage`) stream into the chat, and prompts you send meanwhile wait for them.
