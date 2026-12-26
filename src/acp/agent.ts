@@ -146,16 +146,22 @@ import { fileURLToPath } from 'node:url'
 
 const pkg = readNearestPackageJson(import.meta.url)
 
+const LIST_PAGE_SIZE = 50
+const MAX_LIST_SNAPSHOTS = 8
+const LIST_SNAPSHOT_TTL_MS = 5 * 60_000
+
 export class PiAcpAgent {
   private readonly conn: AcpClient
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
   private readonly freshForks = new Set<string>()
+  private readonly listSnapshots = new Map<string, { cwd: string | null; sessions: SessionInfo[]; expiresAt: number }>()
 
   dispose(): void {
     this.sessions.disposeAll()
     this.freshForks.clear()
+    this.listSnapshots.clear()
   }
 
   // Remember recent session cwd and use it as the default filter.
@@ -1015,32 +1021,52 @@ export class PiAcpAgent {
   }
 
   async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
-    // ACP: filter by cwd if provided.
-    // Zed currently sends `{}` (no cwd), so we default to the last session cwd to
-    // emulate pi's `/resume` picker (project-scoped).
-    const all = listPiSessions()
+    const cwd = params.cwd ?? null
+    const now = Date.now()
+    for (const [id, snapshot] of this.listSnapshots) {
+      if (snapshot.expiresAt <= now) this.listSnapshots.delete(id)
+    }
 
-    const effectiveCwd = (params as any).cwd ?? this.lastSessionCwd
-    const filtered = effectiveCwd ? all.filter(s => s.cwd === effectiveCwd) : all
+    let sessions: SessionInfo[]
+    let id: string
+    let start = 0
+    if (params.cursor != null) {
+      const [key, offset] = params.cursor.split(':')
+      const snapshot = this.listSnapshots.get(key)
+      start = Number(offset)
+      if (
+        !snapshot ||
+        snapshot.cwd !== cwd ||
+        !Number.isSafeInteger(start) ||
+        start <= 0 ||
+        start % LIST_PAGE_SIZE !== 0 ||
+        start >= snapshot.sessions.length ||
+        params.cursor !== `${key}:${start}`
+      ) {
+        throw RequestError.invalidParams('Invalid or expired session list cursor')
+      }
+      sessions = snapshot.sessions
+      id = key
+    } else {
+      // Zed omits cwd. Resolve the active project only when starting a new list.
+      sessions = listPiSessions(cwd ?? this.lastSessionCwd).map(({ sessionId, cwd, title, updatedAt }) => ({
+        sessionId,
+        cwd,
+        title,
+        updatedAt
+      }))
+      if (sessions.length <= LIST_PAGE_SIZE) return { sessions, nextCursor: null, _meta: {} }
 
-    // Cursor-based pagination (opaque cursor). For MVP, we use a simple numeric offset.
-    // If cursor is invalid, treat as 0.
-    const offset = params.cursor ? Number.parseInt(params.cursor, 10) : 0
-    const start = Number.isFinite(offset) && offset > 0 ? offset : 0
+      if (this.listSnapshots.size >= MAX_LIST_SNAPSHOTS) {
+        this.listSnapshots.delete(this.listSnapshots.keys().next().value!)
+      }
+      id = crypto.randomUUID()
+      this.listSnapshots.set(id, { cwd, sessions, expiresAt: Date.now() + LIST_SNAPSHOT_TTL_MS })
+    }
 
-    const PAGE_SIZE = 50
-    const page = filtered.slice(start, start + PAGE_SIZE)
-
-    const sessions: SessionInfo[] = page.map(s => ({
-      sessionId: s.sessionId,
-      cwd: s.cwd,
-      title: s.title,
-      updatedAt: s.updatedAt
-    }))
-
-    const nextCursor = start + PAGE_SIZE < filtered.length ? String(start + PAGE_SIZE) : null
-
-    return { sessions, nextCursor, _meta: {} }
+    const end = start + LIST_PAGE_SIZE
+    const nextCursor = end < sessions.length ? `${id}:${end}` : null
+    return { sessions: sessions.slice(start, end), nextCursor, _meta: {} }
   }
 
   async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
@@ -1342,6 +1368,9 @@ export class PiAcpAgent {
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
     this.freshForks.delete(params.sessionId)
+    for (const [id, snapshot] of this.listSnapshots) {
+      if (snapshot.sessions.some(row => row.sessionId === params.sessionId)) this.listSnapshots.delete(id)
+    }
     this.sessions.close(params.sessionId)
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
