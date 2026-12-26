@@ -289,6 +289,15 @@ function isUnchanged(cached: CachedSessionListItem, st: Stats): boolean {
   )
 }
 
+type SessionOrderKey = { updatedAt?: string | null; sessionId: string }
+
+/** Most recent first. The ID breaks ties, so a position in the list can be found again. */
+export function compareSessionOrder(a: SessionOrderKey, b: SessionOrderKey): number {
+  const [aa, bb] = [a.updatedAt ?? '', b.updatedAt ?? '']
+  if (aa !== bb) return aa < bb ? 1 : -1
+  return a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0
+}
+
 export function listPiSessions(cwd?: string | null): PiSessionListItem[] {
   const sessionsDir = getPiSessionsDir()
   const files: string[] = []
@@ -338,14 +347,7 @@ export function listPiSessions(cwd?: string | null): PiSessionListItem[] {
   }
   listCache = nextCache
 
-  // Sort most recent first.
-  items.sort((a, b) => {
-    const aa = a.updatedAt ?? ''
-    const bb = b.updatedAt ?? ''
-    return bb.localeCompare(aa)
-  })
-
-  return items
+  return items.sort(compareSessionOrder)
 }
 
 export function findPiSession(sessionId: string): PiSessionListItem | null {

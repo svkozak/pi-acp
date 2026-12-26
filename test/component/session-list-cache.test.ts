@@ -69,6 +69,113 @@ test('listSessions re-reads only session files that changed since the previous c
   }
 })
 
+test('list cursors keep working after refreshes, deletions and a restart', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  const dir = join(root, 'sessions')
+  mkdirSync(dir)
+  const oldEnv = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = root
+  const walk = t.mock.method(fs, 'readdirSync')
+  syncBuiltinESMExports()
+  t.after(() => {
+    walk.mock.restore()
+    syncBuiltinESMExports()
+    if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = oldEnv
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+  const cwd = '/tmp/project'
+  for (let i = 0; i < 51; i++) writeSession(dir, String(i), i)
+  const first = await agent.listSessions({ cwd })
+  assert.ok(first.nextCursor)
+  writeSession(dir, 'new', 51)
+  const fresh = await agent.listSessions({ cwd })
+  assert.equal(fresh.sessions[0]?.sessionId, 'new')
+  assert.ok(fresh.nextCursor)
+
+  walk.mock.resetCalls()
+  const next = async (cursor: string, from = agent) =>
+    (await from.listSessions({ cwd, cursor })).sessions.map(s => s.sessionId)
+  assert.deepEqual(await next(fresh.nextCursor), ['1', '0'])
+  assert.deepEqual(await next(first.nextCursor), ['0'])
+  assert.equal(walk.mock.callCount(), 0, 'later pages reuse the list')
+
+  await agent.listSessions({ cwd: '/other' })
+  assert.deepEqual(await next(first.nextCursor), ['0'])
+  const restarted = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+  assert.deepEqual(await next(fresh.nextCursor, restarted), ['1', '0'])
+
+  // '2' is the session the cursor points at.
+  await agent.deleteSession({ sessionId: '2' })
+  await agent.deleteSession({ sessionId: '0' })
+  assert.deepEqual(await next(fresh.nextCursor), ['1'])
+
+  const invalid = { code: -32602 }
+  await assert.rejects(agent.listSessions({ cwd: '/other', cursor: first.nextCursor }), invalid)
+  for (const cursor of ['', 'invalid', '50', ...['null', '{}'].map(s => Buffer.from(s).toString('base64url'))]) {
+    await assert.rejects(next(cursor), invalid)
+  }
+})
+
+test('a session that becomes active while paging is neither skipped nor repeated', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  const dir = join(root, 'sessions')
+  mkdirSync(dir)
+  const oldEnv = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = root
+  t.after(() => {
+    if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = oldEnv
+    rmSync(root, { recursive: true, force: true })
+  })
+  for (let i = 0; i < 53; i++) writeSession(dir, String(i), i)
+
+  const cwd = '/tmp/project'
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+  const first = await agent.listSessions({ cwd })
+  assert.ok(first.nextCursor)
+
+  writeSession(dir, '0', 59)
+  await agent.deleteSession({ sessionId: '1' })
+  await agent.listSessions({ cwd: '/other' })
+  const refreshed = await agent.listSessions({ cwd })
+  assert.equal(refreshed.sessions[0]?.sessionId, '0')
+
+  const second = await agent.listSessions({ cwd, cursor: first.nextCursor })
+  assert.deepEqual(
+    second.sessions.map(s => s.sessionId),
+    ['2', '0']
+  )
+  assert.equal(second.nextCursor, null)
+})
+
+test('sessions updated at the same moment are each listed once across pages', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  const dir = join(root, 'sessions')
+  mkdirSync(dir)
+  const oldEnv = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = root
+  t.after(() => {
+    if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = oldEnv
+    rmSync(root, { recursive: true, force: true })
+  })
+  for (let i = 0; i < 120; i++) writeSession(dir, String(i), 0)
+
+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+  const ids: string[] = []
+  let cursor: string | null | undefined
+  do {
+    const page = await agent.listSessions({ cwd: '/tmp/project', cursor })
+    ids.push(...page.sessions.map(s => s.sessionId))
+    cursor = page.nextCursor
+  } while (cursor)
+  assert.equal(ids.length, 120)
+  assert.equal(new Set(ids).size, 120)
+})
+
 test('listSessions retries a session file whose read failed instead of caching the failure', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
   const dir = join(root, 'sessions', '--tmp-project--')
@@ -234,7 +341,19 @@ test('project pagination includes long headers in a shared custom store', async 
       ['0']
     )
     assert.equal(second.nextCursor, null)
-    assert.equal((await agent.listSessions({})).sessions[0]?.sessionId, 'other')
+    const global = await agent.listSessions({})
+    assert.equal(global.sessions[0]?.sessionId, 'other')
+    assert.ok(global.nextCursor)
+    agent['lastSessionCwd'] = '/other'
+    const continuation = await agent.listSessions({ cursor: global.nextCursor })
+    assert.deepEqual(
+      continuation.sessions.map(s => s.sessionId),
+      ['1', '0']
+    )
+    assert.deepEqual(
+      (await agent.listSessions({})).sessions.map(s => s.sessionId),
+      ['other']
+    )
   } finally {
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
     else process.env.PI_CODING_AGENT_DIR = oldEnv
