@@ -101,3 +101,15 @@ test('old renames use the latest valid session_info and ignore unrelated marker 
   writeFileSync(file, prompt + entries.join('\n'))
   assert.equal(readPiSessionTitle(file), 'Later')
 })
+
+test('a rename crossing the tail boundary is read as a complete record', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'partial.jsonl')
+  const rename = JSON.stringify({ type: 'session_info', name: '跨界' }) + '\r\n'
+  for (const start of [4, 12, 24]) {
+    const padding = 'x'.repeat(256 * 1024 - Buffer.byteLength(rename) + start)
+    writeFileSync(file, prompt + rename + padding)
+    assert.equal(readPiSessionTitle(file), '跨界')
+  }
+})

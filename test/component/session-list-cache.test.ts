@@ -47,7 +47,7 @@ test('listSessions re-reads only session files that changed since the previous c
       first.sessions.map(s => s.title),
       ['Prompt c', 'Prompt b', 'Prompt a']
     )
-    assert.ok(opened.length > 0)
+    assert.deepEqual(opened.sort(), [...files].sort())
 
     opened.length = 0
     await list()
@@ -58,7 +58,7 @@ test('listSessions re-reads only session files that changed since the previous c
       JSON.stringify({ type: 'session_info', id: 'si', timestamp: '2026-02-11T00:00:30.000Z', name: 'Renamed' }) + '\n'
     )
     const third = await list()
-    assert.deepEqual([...new Set(opened)], [files[0]])
+    assert.deepEqual(opened, [files[0]])
     assert.equal(third.sessions.find(s => s.sessionId === 'a')?.title, 'Renamed')
   } finally {
     ;(fs as any).openSync = originalOpenSync
@@ -113,15 +113,15 @@ test('listSessions keeps listing a session whose title could not be read, and re
   mkdirSync(dir, { recursive: true })
   const file = writeSession(dir, 'a', 0)
 
-  // Fail the open after the header read, i.e. the tail read.
-  let opensUntilFailure = Infinity
-  const originalOpenSync = fs.openSync
-  ;(fs as any).openSync = (path: fs.PathLike, ...rest: any[]) => {
-    if (String(path) === file && --opensUntilFailure === 0) {
+  // The initial lookup reads a header and a tail. A cached header only needs the tail.
+  let readsUntilFailure = Infinity
+  const originalReadSync = fs.readSync
+  fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+    if (--readsUntilFailure === 0) {
       throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
     }
-    return (originalOpenSync as any)(path, ...rest)
-  }
+    return originalReadSync(...args)
+  }) as typeof fs.readSync
   syncBuiltinESMExports()
 
   const oldEnv = process.env.PI_CODING_AGENT_DIR
@@ -135,7 +135,7 @@ test('listSessions keeps listing a session whose title could not be read, and re
         s.title
       ])
 
-    opensUntilFailure = 2
+    readsUntilFailure = 2
     assert.deepEqual(await list(), [['a', null]])
     assert.deepEqual(await list(), [['a', 'Prompt a']])
 
@@ -143,18 +143,18 @@ test('listSessions keeps listing a session whose title could not be read, and re
       file,
       JSON.stringify({ type: 'session_info', id: 'si', timestamp: '2026-02-11T00:00:30.000Z', name: 'Renamed' }) + '\n'
     )
-    opensUntilFailure = 2
+    readsUntilFailure = 2
     assert.deepEqual(await list(), [['a', 'Prompt a']])
     assert.deepEqual(await list(), [['a', 'Renamed']])
 
     // An intervening list for a different project refreshes only the header.
     appendFileSync(file, JSON.stringify({ type: 'session_info', name: 'New name' }) + '\n')
     assert.deepEqual((await agent.listSessions({ cwd: '/other' })).sessions, [])
-    opensUntilFailure = 1
+    readsUntilFailure = 1
     assert.deepEqual(await list(), [['a', 'Renamed']])
     assert.deepEqual(await list(), [['a', 'New name']])
   } finally {
-    ;(fs as any).openSync = originalOpenSync
+    fs.readSync = originalReadSync
     syncBuiltinESMExports()
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
     else process.env.PI_CODING_AGENT_DIR = oldEnv
