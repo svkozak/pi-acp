@@ -56,15 +56,19 @@ function walkJsonlFiles(dir: string, out: string[]) {
 }
 
 function readFirstLine(path: string): string | null {
-  // Avoid reading the whole file.
   const fd = openSync(path, 'r')
   try {
+    // Most headers fit in one block. Preserve the 64 KiB limit for long headers.
     const buf = Buffer.alloc(DEFAULT_HEAD_BYTES)
-    const n = readSync(fd, buf, 0, buf.length, 0)
-    if (n <= 0) return null
-    const s = buf.subarray(0, n).toString('utf-8')
-    const idx = s.indexOf('\n')
-    return idx === -1 ? s.trim() : s.slice(0, idx).trim()
+    let end = 0
+    while (end < buf.length) {
+      const n = readSync(fd, buf, end, Math.min(4096, buf.length - end), end)
+      if (!n) break
+      const newline = buf.subarray(end, end + n).indexOf(0x0a)
+      if (newline >= 0) return buf.toString('utf8', 0, end + newline).trim()
+      end += n
+    }
+    return end ? buf.toString('utf8', 0, end).trim() : null
   } finally {
     try {
       closeSync(fd)
@@ -250,47 +254,35 @@ export function readPiSessionTitle(path: string): string | null {
   }
 }
 
-type SessionListRead = { item: PiSessionListItem | null; complete: boolean }
-
-/** `undefined` when the header could not be read; `complete: false` when the tail or title could not. */
-function readSessionListItem(
-  file: string,
-  st: Stats,
-  previous: PiSessionListItem | null | undefined
-): SessionListRead | undefined {
-  let header: { sessionId: string; cwd: string } | null
-  try {
-    const first = readFirstLine(file)
-    header = first ? parseSessionHeader(first) : null
-  } catch {
-    return undefined
-  }
-  if (!header) return { item: null, complete: true }
-
-  const item: PiSessionListItem = {
-    sessionId: header.sessionId,
-    cwd: header.cwd,
-    title: null,
-    updatedAt: st.mtime.toISOString(),
-    sessionFile: file
-  }
-  try {
-    const tail = readTail(file)
-    item.updatedAt = pickUpdatedAtFromTail(tail) ?? item.updatedAt
-    item.title = readTitle(file, tail)
-    return { item, complete: true }
-  } catch {
-    // Still list the session, and read it again next time.
-    return { item: { ...item, title: previous?.title ?? null }, complete: false }
-  }
-}
-
 type CachedSessionListItem = {
   ino: number
   mtimeMs: number
   ctimeMs: number
   size: number
   item: PiSessionListItem | null
+  complete: boolean
+}
+
+function readSessionHeader(
+  file: string,
+  st: Stats,
+  previous: PiSessionListItem | null | undefined
+): CachedSessionListItem | undefined {
+  let first: string | null
+  try {
+    first = readFirstLine(file)
+  } catch {
+    return undefined
+  }
+
+  const header = first ? parseSessionHeader(first) : null
+  const item = header && {
+    ...header,
+    title: previous?.sessionId === header.sessionId && previous.cwd === header.cwd ? previous.title : null,
+    updatedAt: st.mtime.toISOString(),
+    sessionFile: file
+  }
+  return { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, item, complete: false }
 }
 
 let listCache = new Map<string, CachedSessionListItem>()
@@ -301,7 +293,7 @@ function isUnchanged(cached: CachedSessionListItem, st: Stats): boolean {
   )
 }
 
-export function listPiSessions(): PiSessionListItem[] {
+export function listPiSessions(cwd?: string | null): PiSessionListItem[] {
   const sessionsDir = getPiSessionsDir()
   const files: string[] = []
   walkJsonlFiles(sessionsDir, files)
@@ -317,22 +309,27 @@ export function listPiSessions(): PiSessionListItem[] {
       continue
     }
 
-    const hit = listCache.get(file)
-    if (hit && isUnchanged(hit, st)) {
-      nextCache.set(file, hit)
-      if (hit.item) items.push(hit.item)
-      continue
-    }
+    const previous = listCache.get(file)
+    const entry = previous && isUnchanged(previous, st) ? previous : readSessionHeader(file, st, previous?.item)
+    if (!entry) continue
+    nextCache.set(file, entry)
 
-    const read = readSessionListItem(file, st, hit?.item)
-    if (!read) continue
-    if (read.complete) {
-      nextCache.set(file, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, item: read.item })
-    } else if (hit) {
-      // Keep the stale entry for its title; its key no longer matches, so the next call retries.
-      nextCache.set(file, hit)
+    // Folder names can collide and custom stores can mix projects. Keep the
+    // header so a different scope can request the title and activity later.
+    const { item } = entry
+    if (!item || (cwd && item.cwd !== cwd)) continue
+
+    if (!entry.complete) {
+      try {
+        const tail = readTail(file)
+        item.updatedAt = pickUpdatedAtFromTail(tail) ?? item.updatedAt
+        item.title = readTitle(file, tail)
+        entry.complete = true
+      } catch {
+        // Show the last known title and retry the incomplete read next time.
+      }
     }
-    if (read.item) items.push(read.item)
+    items.push(item)
   }
   listCache = nextCache
 

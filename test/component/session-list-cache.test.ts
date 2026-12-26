@@ -8,13 +8,13 @@ import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
 
-function writeSession(dir: string, id: string, minute: number): string {
+function writeSession(dir: string, id: string, minute: number, cwd = '/tmp/project'): string {
   const file = join(dir, `${id}.jsonl`)
   const ts = `2026-02-11T00:${String(minute).padStart(2, '0')}:00.000Z`
   writeFileSync(
     file,
     [
-      JSON.stringify({ type: 'session', version: 3, id, timestamp: ts, cwd: '/tmp/project' }),
+      JSON.stringify({ type: 'session', version: 3, id, timestamp: ts, cwd }),
       JSON.stringify({ type: 'message', id: 'm1', timestamp: ts, message: { role: 'user', content: `Prompt ${id}` } })
     ].join('\n') + '\n'
   )
@@ -146,9 +146,96 @@ test('listSessions keeps listing a session whose title could not be read, and re
     opensUntilFailure = 2
     assert.deepEqual(await list(), [['a', 'Prompt a']])
     assert.deepEqual(await list(), [['a', 'Renamed']])
+
+    // An intervening list for a different project refreshes only the header.
+    appendFileSync(file, JSON.stringify({ type: 'session_info', name: 'New name' }) + '\n')
+    assert.deepEqual((await agent.listSessions({ cwd: '/other' })).sessions, [])
+    opensUntilFailure = 1
+    assert.deepEqual(await list(), [['a', 'Renamed']])
+    assert.deepEqual(await list(), [['a', 'New name']])
   } finally {
     ;(fs as any).openSync = originalOpenSync
     syncBuiltinESMExports()
+    if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = oldEnv
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('scoped lists defer unrelated titles and reuse headers across scopes', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  const dir = join(root, 'sessions', '--tmp-project--')
+  mkdirSync(dir, { recursive: true })
+  // Pi's path encoding maps both working directories to this directory.
+  const a = writeSession(dir, 'a', 1)
+  const b = writeSession(dir, 'b', 2, '/tmp-project')
+  const oldEnv = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = root
+  const open = t.mock.method(fs, 'openSync')
+  syncBuiltinESMExports()
+  try {
+    const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+    const titles = async (cwd?: string) => (await agent.listSessions({ cwd })).sessions.map(s => s.title)
+    const opens = (file: string) => open.mock.calls.filter(call => call.arguments[0] === file).length
+
+    assert.deepEqual(await titles('/tmp/project'), ['Prompt a'])
+    assert.equal(opens(b), 1)
+    open.mock.resetCalls()
+    assert.deepEqual(await titles('/tmp/project'), ['Prompt a'])
+    assert.equal(opens(b), 0)
+    assert.deepEqual(await titles('/tmp-project'), ['Prompt b'])
+    assert.ok(opens(b) > 0)
+    assert.equal(opens(a), 0)
+
+    open.mock.resetCalls()
+    assert.deepEqual(await titles(), ['Prompt b', 'Prompt a'])
+    assert.deepEqual(await titles('/tmp/project'), ['Prompt a'])
+    assert.equal(opens(a) + opens(b), 0)
+
+    writeSession(dir, 'b', 3, '/tmp/project')
+    appendFileSync(b, '\n')
+    assert.deepEqual(await titles('/tmp/project'), ['Prompt b', 'Prompt a'])
+    assert.deepEqual(await titles('/tmp-project'), [])
+  } finally {
+    open.mock.restore()
+    syncBuiltinESMExports()
+    if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
+    else process.env.PI_CODING_AGENT_DIR = oldEnv
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('project pagination includes long headers in a shared custom store', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  const dir = join(root, 'shared')
+  const oldEnv = process.env.PI_CODING_AGENT_DIR
+  process.env.PI_CODING_AGENT_DIR = root
+  try {
+    mkdirSync(dir)
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({ sessionDir: 'shared' }))
+    for (let i = 0; i < 50; i++) writeSession(dir, String(i), i)
+    writeSession(dir, 'other', 59, '/other')
+    const header = { type: 'session', version: 3, id: 'long', extra: '文'.repeat(2000), cwd: '/tmp/project' }
+    const message = {
+      type: 'message',
+      timestamp: '2026-02-11T00:50:00.000Z',
+      message: { role: 'user', content: 'Long' }
+    }
+    writeFileSync(join(dir, 'long.jsonl'), JSON.stringify(header) + '\n' + JSON.stringify(message) + '\n')
+
+    const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
+    const first = await agent.listSessions({ cwd: '/tmp/project' })
+    assert.equal(first.sessions.length, 50)
+    assert.equal(first.sessions[0]?.title, 'Long')
+    assert.ok(first.nextCursor)
+    const second = await agent.listSessions({ cwd: '/tmp/project', cursor: first.nextCursor })
+    assert.deepEqual(
+      second.sessions.map(s => s.sessionId),
+      ['0']
+    )
+    assert.equal(second.nextCursor, null)
+    assert.equal((await agent.listSessions({})).sessions[0]?.sessionId, 'other')
+  } finally {
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
     else process.env.PI_CODING_AGENT_DIR = oldEnv
     rmSync(root, { recursive: true, force: true })
