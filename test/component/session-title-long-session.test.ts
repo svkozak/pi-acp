@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 
-import { listPiSessions } from '../../src/acp/pi-sessions.js'
+import { listPiSessions, readPiSessionTitle } from '../../src/acp/pi-sessions.js'
 
 // Ensures we still pick up session_info.name even if it is older than the tail window.
 
@@ -52,5 +53,51 @@ test('listPiSessions: finds session_info.name even when it is outside the tail w
   } finally {
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR
     else process.env.PI_CODING_AGENT_DIR = oldEnv
+    rmSync(root, { recursive: true, force: true })
   }
+})
+
+const prompt = JSON.stringify({ type: 'message', message: { role: 'user', content: 'First question' } }) + '\r\n'
+const largeMessage = JSON.stringify({
+  type: 'message',
+  message: { role: 'assistant', content: 'x'.repeat(300 * 1024) }
+})
+
+test('an unnamed session only needs the first prompt block decoded by the line scanner', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'unnamed.jsonl')
+  writeFileSync(file, prompt + largeMessage)
+
+  const decode = t.mock.method(StringDecoder.prototype, 'write')
+  const title = readPiSessionTitle(file)
+  const blocks = decode.mock.callCount()
+  decode.mock.restore()
+  assert.equal(title, 'First question')
+  assert.equal(blocks, 1)
+})
+
+test('the only session_info marker can straddle a read boundary outside the tail', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'split.jsonl')
+  const padding = ' '.repeat(64 * 1024 - Buffer.byteLength(prompt + '{"type":') - 4)
+  const info = JSON.stringify({ type: 'session_info', name: '改名 🚀' })
+  writeFileSync(file, prompt + padding + info + '\r\n' + largeMessage)
+  assert.equal(readPiSessionTitle(file), '改名 🚀')
+})
+
+test('old renames use the latest valid session_info and ignore unrelated marker text', t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-acp-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, 'renamed.jsonl')
+  const entries = [
+    '{"type":"session_info","name":"Earlier"}',
+    '{"type":"session_info","name":"Later"}',
+    '{"type":"message","content":"session_info","name":"Ignored"}',
+    '{"type":"session_info","name":',
+    largeMessage
+  ]
+  writeFileSync(file, prompt + entries.join('\n'))
+  assert.equal(readPiSessionTitle(file), 'Later')
 })
