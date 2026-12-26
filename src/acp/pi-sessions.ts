@@ -14,6 +14,7 @@ export type PiSessionListItem = {
 
 const DEFAULT_TAIL_BYTES = 256 * 1024
 const DEFAULT_HEAD_BYTES = 64 * 1024
+const SESSION_INFO_MARKER = '"session_info"'
 
 function readSessionDirFromSettings(agentDir: string): string | null {
   const settingsPath = join(agentDir, 'settings.json')
@@ -111,7 +112,7 @@ function parseSessionHeader(firstLine: string): { sessionId: string; cwd: string
 }
 
 function parseSessionInfoName(line: string): string | null {
-  if (!line.includes('"session_info"')) return null
+  if (!line.includes(SESSION_INFO_MARKER)) return null
   try {
     const obj = JSON.parse(line.trim()) as any
     return obj?.type === 'session_info' && typeof obj?.name === 'string' ? obj.name.trim() : null
@@ -130,10 +131,26 @@ function pickTitleFromTail(tail: string): string | null {
   return null
 }
 
-function scanLines(path: string, visit: (line: string) => boolean): void {
+function containsMarker(fd: number, buf: Buffer, marker: Buffer): boolean {
+  let kept = 0
+  while (true) {
+    const n = readSync(fd, buf, kept, buf.length - kept, null)
+    if (!n) return false
+    const block = buf.subarray(0, kept + n)
+    if (block.includes(marker)) return true
+
+    // A marker can span two reads, including short reads.
+    kept = Math.min(marker.length - 1, block.length)
+    block.copy(buf, 0, block.length - kept)
+  }
+}
+
+function scanLines(path: string, visit: (line: string) => boolean, requiredText?: string): void {
   const fd = openSync(path, 'r')
   try {
     const buf = Buffer.alloc(DEFAULT_HEAD_BYTES)
+    // Skip decoding unnamed histories. On a possible match, read from offset zero.
+    if (requiredText && !containsMarker(fd, buf, Buffer.from(requiredText))) return
     const decoder = new StringDecoder('utf8')
     let leftover = ''
     let offset = 0
@@ -158,10 +175,14 @@ function scanLines(path: string, visit: (line: string) => boolean): void {
 function scanSessionInfoNameFromFile(path: string): string | null {
   // Fallback when the session_info entry is older than our tail window.
   let lastName: string | null = null
-  scanLines(path, line => {
-    lastName = parseSessionInfoName(line) ?? lastName
-    return false
-  })
+  scanLines(
+    path,
+    line => {
+      lastName = parseSessionInfoName(line) ?? lastName
+      return false
+    },
+    SESSION_INFO_MARKER
+  )
   return lastName
 }
 
