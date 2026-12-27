@@ -1,5 +1,16 @@
-import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync, existsSync, type Stats } from 'node:fs'
-import { join, resolve, isAbsolute } from 'node:path'
+import {
+  readdirSync,
+  readFileSync,
+  statSync,
+  lstatSync,
+  realpathSync,
+  openSync,
+  readSync,
+  closeSync,
+  existsSync,
+  type Stats
+} from 'node:fs'
+import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { promptToSessionTitle } from './translate/prompt.js'
 import { expandHome, getAgentDir } from './pi-settings.js'
@@ -36,6 +47,40 @@ function readSessionDirFromSettings(agentDir: string): string | null {
 export function getPiSessionsDir(): string {
   const agentDir = getAgentDir()
   return readSessionDirFromSettings(agentDir) ?? join(agentDir, 'sessions')
+}
+
+export function isManagedSessionFilePath(sessionFile: string, sessionsDir = getPiSessionsDir()): boolean {
+  if (!sessionFile || !sessionFile.endsWith('.jsonl')) return false
+
+  let realSessionsDir: string
+  try {
+    realSessionsDir = realpathSync(sessionsDir)
+  } catch {
+    return false
+  }
+
+  let st: Stats
+  try {
+    st = lstatSync(sessionFile)
+  } catch {
+    return false
+  }
+
+  if (st.isSymbolicLink() || !st.isFile()) return false
+
+  let realParent: string
+  try {
+    realParent = realpathSync(dirname(sessionFile))
+  } catch {
+    return false
+  }
+
+  const rel = relative(realSessionsDir, realParent)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return false
+  }
+
+  return true
 }
 
 function walkJsonlFiles(dir: string, out: string[]) {

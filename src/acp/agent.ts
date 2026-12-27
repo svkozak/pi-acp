@@ -33,7 +33,7 @@ import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } fr
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
-import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
+import { listPiSessions, findPiSession, readPiSessionTitle, isManagedSessionFilePath } from './pi-sessions.js'
 import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
@@ -1355,9 +1355,9 @@ export class PiAcpAgent {
 
     const sessionFile = stored?.sessionFile ?? piSession?.sessionFile
 
-    if (sessionFile) {
+    if (sessionFile && isManagedSessionFilePath(sessionFile)) {
       try {
-        if (existsSync(sessionFile)) unlinkSync(sessionFile)
+        unlinkSync(sessionFile)
       } catch {
         // best-effort cleanup
       }
