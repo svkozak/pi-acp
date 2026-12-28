@@ -14,6 +14,7 @@ import { PiAcpAgent } from './agent.js'
 
 /** The client-side ACP methods this adapter calls. */
 export interface AcpClient {
+  notify?(method: string, params: Record<string, unknown>): Promise<void>
   sessionUpdate(params: SessionNotification): Promise<void>
   requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse>
   createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse>
@@ -21,6 +22,7 @@ export interface AcpClient {
 
 function toAcpClient(client: AgentContext): AcpClient {
   return {
+    notify: (method, params) => client.notify(method, params),
     sessionUpdate: params => client.notify(methods.client.session.update, params),
     requestPermission: params => client.request(methods.client.session.requestPermission, params),
     createElicitation: params => client.request(methods.client.elicitation.create, params)
