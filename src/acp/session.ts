@@ -8,7 +8,7 @@ import type {
   ToolKind
 } from '@agentclientprotocol/sdk/unstable'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
-import type { AcpClient } from './connection.js'
+import type { AcpClient, DialogOptions, UpdateOrigin } from './connection.js'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
@@ -33,7 +33,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
-import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
+import { displayedCustomMessageText, isSavedCustomMessage, piMessageKey } from './translate/pi-messages.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -45,9 +45,29 @@ type SessionCreateParams = {
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
 
+/**
+ * Follows one prompt. The calls are synchronous, so whatever a turn's end queues for the client
+ * goes out before the next turn starts.
+ */
+export interface TurnObserver {
+  started(): void
+  /** pi saved the prompt as the user message with this key (see piMessageKey). */
+  saved(messageKey: string): void
+  ended(outcome: TurnOutcome): void
+}
+
+export type TurnOutcome = { stopReason: StopReason } | { error: unknown }
+
 type PendingTurn = {
   modelStarted: boolean
+  // Cancelled before pi reported a run. pi ignores an abort while it still prepares one.
+  abortOnStart?: boolean
   title?: string
+  observer?: TurnObserver
+  // pi took the prompt itself, rather than an extension handling it.
+  accepted?: boolean
+  // The first user message pi started in this turn.
+  userMessageKey?: string
   // pi reported agent_settled; a later agent_start is a run pi started on its own.
   piSettled?: boolean
   error?: Error
@@ -60,6 +80,7 @@ type QueuedTurn = {
   message: string
   images: unknown[]
   title?: string
+  observer?: TurnObserver
   resolve: (reason: StopReason) => void
   reject: (err: unknown) => void
 }
@@ -95,6 +116,12 @@ function toUsageUpdate(stats: PiSessionStats | null | undefined): SessionUpdate 
   if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0)
     return { sessionUpdate: 'usage_update', used, size }
   return { sessionUpdate: 'usage_update', used, size, cost: { amount: cost, currency: 'USD' } }
+}
+
+function createSignal(): { promise: Promise<void>; resolve: () => void } {
+  let resolve = () => {}
+  const promise = new Promise<void>(r => (resolve = r))
+  return { promise, resolve }
 }
 
 async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
@@ -336,13 +363,8 @@ export class PiAcpSession {
 
   private startupInfo: string | null = null
   private announced: boolean
-  // `customMessage`: the pi message behind the update, which a session/load replay may already have shown.
-  private readonly heldUpdates: Array<{ update: SessionUpdate; customMessage?: unknown }> = []
-  private readonly announcedSignal: { promise: Promise<void>; resolve: () => void } = (() => {
-    let resolve = () => {}
-    const promise = new Promise<void>(r => (resolve = r))
-    return { promise, resolve }
-  })()
+  private readonly heldUpdates: Array<{ send: () => Promise<void>; customMessage?: unknown }> = []
+  private announcedSignal = createSignal()
   private startupInfoSent = false
   private initialTitlePending: boolean
   private lastPublishedTitle: string | null | undefined
@@ -365,6 +387,7 @@ export class PiAcpSession {
   // that began after the command reported `handled`. Prompts wait for it to settle, since pi
   // rejects a prompt sent while it runs.
   private untrackedRun = false
+  private untrackedRunOutcome: TurnOutcome = { stopReason: 'end_turn' }
   private readonly steersInFlight = new Set<Promise<void>>()
   private disposed = false
   private terminalError: Error | null = null
@@ -400,6 +423,7 @@ export class PiAcpSession {
   private deliveryLatencyMs: number | null = null
   private deltaBuffer: {
     sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk'
+    messageKey: string | undefined
     text: string
   } | null = null
   private deltaFlushTimer: ReturnType<typeof setTimeout> | null = null
@@ -419,6 +443,7 @@ export class PiAcpSession {
   // thinking block. Clients render chunks in arrival order, so that would split the thought block
   // around the first words of the answer. Hold the answer briefly while reasoning may still arrive.
   private readonly answerHoldMs = answerHoldMsFromEnv()
+  private assistantMessage: unknown
   private messageHasThinking = false
   private answerShown = false
   private heldAnswer = ''
@@ -469,8 +494,12 @@ export class PiAcpSession {
     this.emit({ sessionUpdate: 'session_info_update', _meta: { piAcp: { queueDepth: 0, running: false } } })
     const delivered = this.flushEmits()
     for (const turn of turns) {
-      if (error) void delivered.then(() => turn.reject(error))
-      else turn.resolve('cancelled')
+      if (error) {
+        turn.observer?.ended({ error })
+        void delivered.then(() => turn.reject(error))
+      } else {
+        turn.resolve('cancelled')
+      }
     }
   }
 
@@ -478,7 +507,26 @@ export class PiAcpSession {
     if (this.disposed || this.terminalError) return
     this.failUnfinishedToolCalls()
     this.terminalError = toPromptError(error)
+    this.untrackedRunOutcome = { error: this.terminalError }
+    this.setUntrackedRun(false)
     this.settleTurns(this.cancelRequested ? undefined : this.terminalError)
+  }
+
+  private setUntrackedRun(running: boolean): void {
+    if (this.untrackedRun === running) return
+    this.untrackedRun = running
+    if (running) this.untrackedRunOutcome = { stopReason: 'end_turn' }
+    this.conn.untrackedRun?.(this, running ? undefined : this.untrackedRunOutcome)
+  }
+
+  /** Ends all work as cancelled and delivers its last updates, for a session about to be closed. */
+  async finish(): Promise<void> {
+    this.unsubscribeEvents()
+    this.failUnfinishedToolCalls()
+    this.cancelRequested = true
+    this.setUntrackedRun(false)
+    this.settleTurns()
+    await this.flushEmits()
   }
 
   setStartupInfo(text: string) {
@@ -501,7 +549,7 @@ export class PiAcpSession {
     })
   }
 
-  async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
+  async prompt(message: string, images: unknown[] = [], title?: string, observer?: TurnObserver): Promise<StopReason> {
     if (this.terminalError) throw this.terminalError
     if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
     // A prompt that arrives while session/load replays history runs once the session is announced,
@@ -514,7 +562,17 @@ export class PiAcpSession {
       if (this.cancelCount !== cancelCount) return 'cancelled'
     }
     const turnPromise = new Promise<StopReason>((resolve, reject) => {
-      const queued: QueuedTurn = { message, images, title, resolve, reject }
+      const queued: QueuedTurn = {
+        message,
+        images,
+        title,
+        observer,
+        resolve: stopReason => {
+          observer?.ended({ stopReason })
+          resolve(stopReason)
+        },
+        reject
+      }
 
       // If a turn is already running, enqueue.
       if (this.pendingTurn || this.untrackedRun) {
@@ -522,13 +580,15 @@ export class PiAcpSession {
 
         // Best-effort: notify client that a prompt was queued.
         // This doesn't work in Zed yet, needs to be revisited
-        this.emit({
-          sessionUpdate: 'agent_message_chunk',
-          content: {
-            type: 'text',
-            text: `Queued message (position ${this.turnQueue.length}).`
-          }
-        })
+        if (!observer) {
+          this.emit({
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: `Queued message (position ${this.turnQueue.length}).`
+            }
+          })
+        }
 
         // Also publish queue depth via session info metadata.
         // This also not visible in the client
@@ -569,15 +629,18 @@ export class PiAcpSession {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
     this.cancelCount++
+    if (this.pendingTurn && !this.pendingTurn.modelStarted) this.pendingTurn.abortOnStart = true
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
       for (const t of queued) t.resolve('cancelled')
 
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Cleared queued prompts.' }
-      })
+      if (queued.some(t => !t.observer)) {
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Cleared queued prompts.' }
+        })
+      }
       this.emit({
         sessionUpdate: 'session_info_update',
         _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) || this.untrackedRun } }
@@ -610,6 +673,10 @@ export class PiAcpSession {
     const result = this.titleUpdateQueue.then(update)
     this.titleUpdateQueue = result.catch(() => {})
     return result
+  }
+
+  get title(): string | null {
+    return this.lastPublishedTitle ?? null
   }
 
   publishTitle(title: string | null, updatedAt: string | null = new Date().toISOString()): Promise<void> {
@@ -658,18 +725,41 @@ export class PiAcpSession {
     this.announced = true
     this.sendStartupInfoIfPending()
     const replayed = [...replayedHistory]
-    for (const { update, customMessage } of this.heldUpdates.splice(0)) {
+    for (const { send, customMessage } of this.heldUpdates.splice(0)) {
       const saved = customMessage ? replayed.findIndex(m => isSavedCustomMessage(m, customMessage)) : -1
-      if (saved === -1) this.emitImmediate(update)
+      if (saved === -1) this.enqueue(send)
       else replayed.splice(saved, 1)
     }
     this.announcedSignal.resolve()
   }
 
-  private emitImmediate(update: SessionUpdate, customMessage?: unknown): void {
+  get whenAnnounced(): Promise<void> {
+    return this.announcedSignal.promise
+  }
+
+  /** Holds new updates and prompts until the next announce(), e.g. while history is replayed. */
+  async hold(): Promise<void> {
+    await this.flushEmits()
+    if (!this.announced) return
+    this.announced = false
+    this.announcedSignal = createSignal()
+  }
+
+  private emitImmediate(update: SessionUpdate, origin?: UpdateOrigin): void {
+    const { sessionId } = this
+    this.enqueue(() => this.conn.sessionUpdate({ sessionId, update }, origin), origin?.customMessage)
+  }
+
+  /** Sends something to the client in turn, behind the updates emitted so far. */
+  deliver(send: () => Promise<void>): void {
+    this.flushDeltaBuffer()
+    this.enqueue(send)
+  }
+
+  private enqueue(send: () => Promise<void>, customMessage?: unknown): void {
     if (this.disposed) return
     if (!this.announced) {
-      this.heldUpdates.push({ update, customMessage })
+      this.heldUpdates.push({ send, customMessage })
       return
     }
     // Serialize update delivery.
@@ -678,10 +768,7 @@ export class PiAcpSession {
       .then(async () => {
         if (this.disposed) return
         const startedAt = Date.now()
-        await this.conn.sessionUpdate({
-          sessionId: this.sessionId,
-          update
-        })
+        await send()
         const elapsed = Date.now() - startedAt
         this.deliveryLatencyMs =
           this.deliveryLatencyMs === null ? elapsed : this.deliveryLatencyMs * 0.75 + elapsed * 0.25
@@ -711,22 +798,33 @@ export class PiAcpSession {
     const buffered = this.deltaBuffer
     this.deltaBuffer = null
     if (!buffered) return
-    this.emitImmediate({
-      sessionUpdate: buffered.sessionUpdate,
-      content: { type: 'text', text: buffered.text } satisfies ContentBlock
-    })
+    this.emitImmediate(
+      {
+        sessionUpdate: buffered.sessionUpdate,
+        content: { type: 'text', text: buffered.text } satisfies ContentBlock
+      },
+      { messageKey: buffered.messageKey }
+    )
   }
 
-  private emitDelta(sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk', text: string): void {
+  private emitDelta(
+    sessionUpdate: 'agent_message_chunk' | 'agent_thought_chunk',
+    text: string,
+    contentIndex: unknown
+  ): void {
     if (!text) return
-    if (this.deltaBuffer && this.deltaBuffer.sessionUpdate !== sessionUpdate) this.flushDeltaBuffer()
+    const messageKey = piMessageKey(this.assistantMessage, contentIndex)
+    const buffered = this.deltaBuffer
+    if (buffered && (buffered.sessionUpdate !== sessionUpdate || buffered.messageKey !== messageKey)) {
+      this.flushDeltaBuffer()
+    }
     // An idle stream sends its first delta at once; deltas within the following window are batched.
     if (!this.deltaBuffer && !this.deltaFlushTimer && this.emitQueueDepth === 0) {
-      this.emitImmediate({ sessionUpdate, content: { type: 'text', text } satisfies ContentBlock })
+      this.emitImmediate({ sessionUpdate, content: { type: 'text', text } satisfies ContentBlock }, { messageKey })
       this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs())
       return
     }
-    if (!this.deltaBuffer) this.deltaBuffer = { sessionUpdate, text: '' }
+    if (!this.deltaBuffer) this.deltaBuffer = { sessionUpdate, messageKey, text: '' }
     this.deltaBuffer.text += text
     if (this.deltaBuffer.text.length >= PiAcpSession.deltaFlushMaxChars) {
       this.flushDeltaBuffer()
@@ -737,14 +835,14 @@ export class PiAcpSession {
     }
   }
 
-  private emit(update: SessionUpdate, customMessage?: unknown): void {
+  private emit(update: SessionUpdate, origin?: UpdateOrigin): void {
     // Structured events are ordering boundaries. Flush all preceding model
     // text before queueing the event, then start a fresh delta batch afterward.
     this.flushDeltaBuffer()
-    this.emitImmediate(update, customMessage)
+    this.emitImmediate(update, origin)
   }
 
-  private async flushEmits(): Promise<void> {
+  async flushEmits(): Promise<void> {
     this.flushDeltaBuffer()
     await this.lastEmit
   }
@@ -841,10 +939,12 @@ export class PiAcpSession {
   private startNextQueuedTurn(): void {
     const next = this.turnQueue.shift()
     if (next) {
-      this.emit({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: `Starting queued message. (${this.turnQueue.length} remaining)` }
-      })
+      if (!next.observer) {
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `Starting queued message. (${this.turnQueue.length} remaining)` }
+        })
+      }
       this.startTurn(next)
     } else {
       this.emit({
@@ -888,29 +988,33 @@ export class PiAcpSession {
     const delta = bashOutputDelta(previous, text)
     this.bashOutputSnapshots.set(params.toolCallId, text)
 
-    this.emit({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: params.toolCallId,
-      status: params.status,
-      _meta: {
-        ...(delta ? bashTerminalOutputMeta(params.toolCallId, delta) : {}),
-        ...(params.status === 'completed' || params.status === 'failed'
-          ? bashTerminalExitMeta(params.toolCallId, bashExitCode(params.result, Boolean(params.isError)))
-          : {})
-      }
-    })
+    this.emit(
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: params.toolCallId,
+        status: params.status,
+        _meta: {
+          ...(delta ? bashTerminalOutputMeta(params.toolCallId, delta) : {}),
+          ...(params.status === 'completed' || params.status === 'failed'
+            ? bashTerminalExitMeta(params.toolCallId, bashExitCode(params.result, Boolean(params.isError)))
+            : {})
+        }
+      },
+      { replacesOutput: !text.startsWith(previous) }
+    )
   }
 
   /** Sends held answer text. Once any answer text is shown, the rest of the message streams directly. */
   private releaseAnswer(): void {
     if (this.answerHoldTimer) clearTimeout(this.answerHoldTimer)
     this.answerHoldTimer = null
+    const messageKey = piMessageKey(this.assistantMessage, this.heldAnswerIndex)
     this.heldAnswerIndex = undefined
     const text = this.heldAnswer
     this.heldAnswer = ''
     if (!text) return
     this.answerShown = true
-    this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+    this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }, { messageKey })
   }
 
   private holdAnswer(): void {
@@ -948,11 +1052,13 @@ export class PiAcpSession {
     const turn: PendingTurn = {
       modelStarted: false,
       title: t.title,
+      observer: t.observer,
       resolve: t.resolve,
       reject: t.reject,
       completionReason: 'end_turn'
     }
     this.pendingTurn = turn
+    t.observer?.started()
     void this.maybeAutoTitle(t.title)
 
     // Publish queue depth (0 because we're starting the turn now).
@@ -967,6 +1073,10 @@ export class PiAcpSession {
     this.proc.prompt(t.message, t.images).then(
       disposition => {
         if (disposition === 'handled') this.settleTurnGuarded(turn, true)
+        else {
+          turn.accepted = true
+          this.reportSavedPrompt(turn)
+        }
       },
       err => {
         if (this.disposed || this.terminalError || this.pendingTurn !== turn) return
@@ -974,6 +1084,11 @@ export class PiAcpSession {
         this.settleTurns(this.cancelRequested ? undefined : error)
       }
     )
+  }
+
+  /** pi's reply to the prompt and its user message arrive in either order. */
+  private reportSavedPrompt(turn: PendingTurn): void {
+    if (turn.accepted && turn.userMessageKey) turn.observer?.saved(turn.userMessageKey)
   }
 
   private handlePiEvent(ev: PiRpcEvent) {
@@ -987,6 +1102,12 @@ export class PiAcpSession {
       case 'message_start': {
         this.messageHasThinking = false
         this.answerShown = false
+        const role = (ev.message as { role?: unknown } | undefined)?.role
+        this.assistantMessage = role === 'assistant' ? ev.message : undefined
+        if (role === 'user' && this.pendingTurn && !this.pendingTurn.userMessageKey) {
+          this.pendingTurn.userMessageKey = piMessageKey(ev.message)
+          this.reportSavedPrompt(this.pendingTurn)
+        }
         break
       }
 
@@ -996,18 +1117,20 @@ export class PiAcpSession {
         const message = ev.message
         const customText = displayedCustomMessageText(message)
         if (customText) {
-          this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }, message)
+          this.emit(
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } },
+            { customMessage: message }
+          )
         }
-        if (
-          !this.pendingTurn ||
-          this.pendingTurn.piSettled ||
-          !message ||
-          typeof message !== 'object' ||
-          !('role' in message) ||
-          message.role !== 'assistant'
-        )
-          break
+        if (!message || typeof message !== 'object' || !('role' in message) || message.role !== 'assistant') break
         const reason = stringProp(message, 'stopReason')
+        if (!this.pendingTurn || this.pendingTurn.piSettled) {
+          this.untrackedRunOutcome =
+            reason === 'error'
+              ? { error: toPromptError(stringProp(message, 'errorMessage')) }
+              : { stopReason: reason === 'aborted' ? 'cancelled' : reason === 'length' ? 'max_tokens' : 'end_turn' }
+          break
+        }
         this.pendingTurn.completionReason = reason === 'length' ? 'max_tokens' : 'end_turn'
         if (reason === 'error') this.pendingTurn.error = toPromptError(stringProp(message, 'errorMessage'))
         else if (reason === 'aborted') this.cancelRequested = true
@@ -1028,8 +1151,9 @@ export class PiAcpSession {
         if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
           if (this.answerShown || !this.messageHasThinking || this.answerHoldMs === 0) {
             this.answerShown = true
-            this.emitDelta('agent_message_chunk', ame.delta)
+            this.emitDelta('agent_message_chunk', ame.delta, ame.contentIndex)
           } else {
+            if (this.heldAnswer && ame.contentIndex !== this.heldAnswerIndex) this.releaseAnswer()
             if (!this.heldAnswer) {
               this.heldAnswerIndex = typeof ame.contentIndex === 'number' ? ame.contentIndex : undefined
               this.heldAnswerSince = Date.now()
@@ -1048,7 +1172,7 @@ export class PiAcpSession {
             this.heldAnswerIndex !== undefined &&
             ame.contentIndex > this.heldAnswerIndex
           if (newBlock) this.releaseAnswer()
-          this.emitDelta('agent_thought_chunk', ame.delta)
+          this.emitDelta('agent_thought_chunk', ame.delta, ame.contentIndex)
           // Late reasoning is still arriving: keep holding the answer.
           if (this.answerHoldTimer) this.holdAnswer()
           break
@@ -1394,9 +1518,14 @@ export class PiAcpSession {
       }
 
       case 'agent_start': {
-        if (this.pendingTurn && !this.pendingTurn.piSettled) this.pendingTurn.modelStarted = true
-        else {
-          this.untrackedRun = true
+        if (this.pendingTurn && !this.pendingTurn.piSettled) {
+          this.pendingTurn.modelStarted = true
+          if (this.pendingTurn.abortOnStart) {
+            this.pendingTurn.abortOnStart = false
+            void this.proc.abort().catch(() => {})
+          }
+        } else {
+          this.setUntrackedRun(true)
           // A cancel before this run doesn't apply to it; a settling turn still needs its cancelled reason.
           if (!this.pendingTurn) this.cancelRequested = false
         }
@@ -1418,7 +1547,7 @@ export class PiAcpSession {
       case 'agent_settled': {
         this.failUnfinishedToolCalls()
         if (this.untrackedRun) {
-          this.untrackedRun = false
+          this.setUntrackedRun(false)
           if (!this.pendingTurn) this.startNextQueuedTurn()
         } else if (this.pendingTurn) {
           this.pendingTurn.piSettled = true
@@ -1539,7 +1668,7 @@ export class PiAcpSession {
     await this.flushEmits()
     let res: Awaited<ReturnType<AcpClient['createElicitation']>>
     try {
-      res = await this.conn.createElicitation(form.request)
+      res = await this.conn.createElicitation(form.request, dialogOptions(ev))
     } catch (e) {
       if (e instanceof RequestError && e.code === METHOD_NOT_FOUND) {
         // -32601 means this client can't do forms after all; stop asking in every session.
@@ -1610,16 +1739,18 @@ export class PiAcpSession {
     // Show the text leading up to the dialog before the dialog itself.
     await this.flushEmits()
     try {
-      return await this.conn.requestPermission({
-        sessionId: this.sessionId,
-        toolCall: extensionUiToolCall(id, ev),
-        options
-      })
+      const { sessionId } = this
+      const toolCall = extensionUiToolCall(id, ev)
+      return await this.conn.requestPermission({ sessionId, toolCall, options }, dialogOptions(ev))
     } catch {
       await this.proc.sendExtensionUiResponse({ id, cancelled: true })
       return null
     }
   }
+}
+
+function dialogOptions({ timeout }: PiRpcEvent): DialogOptions {
+  return typeof timeout === 'number' ? { timeout } : {}
 }
 
 function extensionUiToolCall(id: string, ev: PiRpcEvent) {

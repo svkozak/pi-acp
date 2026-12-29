@@ -1,5 +1,5 @@
 import { ndJsonStream } from '@agentclientprotocol/sdk/unstable'
-import { connectPiAcpAgent } from './acp/connection.js'
+import { servePiAcp } from './acp/serve.js'
 import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
 // Terminal Auth entrypoint. The ACP client launches the agent with `--terminal-login`.
 if (process.argv.includes('--terminal-login')) {
@@ -51,12 +51,12 @@ const output = new ReadableStream<Uint8Array>({
 // embedded images can exceed. The peer is the local client that launched us, so don't cap it.
 const stream = ndJsonStream(input, output, { maxMessageBytes: Number.MAX_SAFE_INTEGER })
 
-const { agent, connection } = connectPiAcpAgent(stream)
+const { closed, dispose } = servePiAcp(stream, { v2: process.env.PI_ACP_DISABLE_V2 !== 'true' })
 
 function shutdown() {
   try {
     // Best-effort: dispose session subprocesses when the client disconnects.
-    agent.dispose()
+    dispose()
   } catch {
     // ignore
   }
@@ -67,7 +67,7 @@ function shutdown() {
   }
 }
 
-void connection.closed.then(shutdown)
+void closed.then(shutdown)
 
 process.stdin.on('end', shutdown)
 process.stdin.on('close', shutdown)

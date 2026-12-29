@@ -1202,8 +1202,8 @@ test('PiAcpSession: cancel flips stopReason to cancelled', async () => {
   })
 
   const p = session.prompt('hello')
-  await session.cancel()
   proc.emit({ type: 'agent_start' })
+  await session.cancel()
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
   proc.emit({ type: 'agent_settled' })

@@ -24,6 +24,10 @@ const extension = `export default function(pi) {
       pi.sendUserMessage('Reply with hello.');
       return { action: 'handled' };
     }
+    if (event.text === 'later') {
+      setTimeout(() => pi.sendUserMessage('Reply with hello.'), 200);
+      return { action: 'handled' };
+    }
     return { action: 'continue' };
   });
 }`
@@ -36,7 +40,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
+async function client(t, root, pi, entry, providerUrl, { projectTrusted = false, protocolVersion = 1 } = {}) {
   const directory = await mkdtemp(join(root, 'case-'))
   const home = join(directory, 'home')
   const agent = join(directory, 'agent')
@@ -146,11 +150,13 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
       send({ id: requestId, method, params })
     })
   }
-  await request('initialize', {
-    protocolVersion: 1,
-    clientCapabilities: {},
-    clientInfo: { name: 'pi-regression', version: '1' }
-  })
+  const info = { name: 'pi-regression', version: '1' }
+  await request(
+    'initialize',
+    protocolVersion === 2
+      ? { protocolVersion, info, capabilities: {} }
+      : { protocolVersion, clientCapabilities: {}, clientInfo: info }
+  )
   const { sessionId } = await request('session/new', { cwd: workspace, mcpServers: [] })
   return {
     updates,
@@ -251,8 +257,22 @@ test('real Pi 1.8.0 prompt completion over ACP', { timeout: 600_000 }, async t =
     })
   }
   await t.test('trusted project loads its project extension', async t => {
-    const acp = await client(t, root, pi, entry, url, true)
+    const acp = await client(t, root, pi, entry, url, { projectTrusted: true })
     assert.equal((await acp.prompt('project-probe')).stopReason, 'end_turn')
     assert.ok(!acp.updates.some(update => update.content?.text?.includes('hello from local provider')))
+  })
+  await t.test('ACP v2 reports a run that an extension starts after its prompt was handled', async t => {
+    modelRequest = deferred()
+    releaseModel = deferred()
+    t.after(() => releaseModel.resolve())
+    const acp = await client(t, root, pi, entry, url, { protocolVersion: 2 })
+    const states = () => acp.updates.filter(update => update.sessionUpdate === 'state_update').map(({ state }) => state)
+    assert.ok((await acp.prompt('later')).messageId)
+    await modelRequest.promise
+    assert.deepEqual(states(), ['running', 'idle', 'running'])
+    releaseModel.resolve()
+    while (states().length < 4) await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(states().at(-1), 'idle')
+    assert.ok(acp.updates.some(update => update.content?.[0]?.text === 'hello from local provider'))
   })
 })

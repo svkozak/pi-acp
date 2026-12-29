@@ -12,6 +12,11 @@ Expect some minor breaking changes.
 
 ## Features
 
+- Serves ACP v1 and, to clients that ask for it, [ACP v2](https://agentclientprotocol.com/protocol/v2/overview) (preview). With v2:
+  - The session reports when it is running, waiting for the user or idle, also for runs that pi or an extension starts without a prompt
+  - Messages have IDs. A resumed session replays its prompts and answers under the same IDs, without interrupting a turn that is still running
+  - File edits carry a Git patch, and `bash` output is shown in terminals without client-specific metadata
+  - Notifications from pi extensions are shown as notices
 - Streams assistant output as ACP `agent_message_chunk`
 - Maps pi tool execution to ACP `tool_call` / `tool_call_update`
   - Tool call locations are surfaced when available for ACP clients that support opening the referenced file/context
@@ -30,6 +35,7 @@ Expect some minor breaking changes.
 - Session persistence
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` and `session/resume` can reattach to a previous pi session file
+  - With ACP v2, it also stores the IDs of a session's prompts in `~/.pi/pi-acp/prompts/`, without their text
 - Slash commands
   - Lists pi's prompt templates, skill commands and extension commands, and passes them to pi, which expands or runs them
   - Adds a small set of built-in commands for headless/editor usage
@@ -127,6 +133,7 @@ Point your ACP client to the built `dist/index.js`:
 - `PI_ACP_ENABLE_EMBEDDED_CONTEXT=true` advertises ACP `promptCapabilities.embeddedContext` support to the client.
   - Default: unset/any other value means `false`.
   - When disabled, compliant ACP clients should avoid sending embedded `resource` blocks. If they send them anyway, `pi-acp` still degrades gracefully by converting them into plain-text prompt context.
+- `PI_ACP_DISABLE_V2=true` serves only ACP v1, whatever version the client asks for.
 - `PI_ACP_THINK_HOLD_MS` (default `200`): some providers send reasoning after the answer has begun. To keep it in the same thinking block, pi-acp holds the start of the answer until no reasoning has arrived for this many milliseconds (at most 5× this long). `0` turns the hold off.
 - `PI_SKIP_VERSION_CHECK=1` (any value) skips the check for a newer pi on npm that runs on every `session/new` (up to ~1 s). `PI_OFFLINE=1` (`true`/`yes`) skips it too. Both are pi's own variables and are passed on to pi, which treats them the same way.
 
@@ -229,8 +236,9 @@ Project layout:
 ## Limitations
 
 - No ACP filesystem delegation (`fs/*`) and no ACP terminal delegation (`terminal/*`). pi reads/writes and executes locally.
-- MCP servers are accepted in ACP params and stored in session state, but not wired through to pi in this adapter. If you use [pi MCP adapter](https://github.com/nicobailon/pi-mcp-adapter) it will be available in the ACP client.
+- MCP servers are accepted in ACP params and stored in session state, but not wired through to pi in this adapter. With ACP v2, where clients only send servers an agent advertises support for, they are rejected. If you use [pi MCP adapter](https://github.com/nicobailon/pi-mcp-adapter) it will be available in the ACP client.
 - Assistant streaming is currently sent as `agent_message_chunk` (no separate thought stream).
+- ACP v2 has no steering or fork support yet
 - Queue is implemented client-side and should work like pi's `one-at-a-time`
 - ~~ACP clients don't yet suport session history, but ACP sessions from `pi-acp` can be `/resume`d in pi directly~~
 

@@ -18,6 +18,7 @@ import {
   type ResumeSessionResponse,
   type SessionConfigOption,
   type SessionInfo,
+  type SessionUpdate,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
@@ -29,13 +30,20 @@ import {
 } from '@agentclientprotocol/sdk/unstable'
 import { getAuthMethods } from './auth.js'
 import type { AcpClient } from './connection.js'
-import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
+import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession, type TurnObserver } from './session.js'
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
+import {
+  displayedCustomMessageText,
+  piAssistantReplayChunks,
+  piMessageImages,
+  piMessageKey,
+  normalizePiMessageText
+} from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import { deletePromptLog } from './v2/prompt-log.js'
 import {
   bashCommand,
   bashExitCode,
@@ -117,6 +125,13 @@ function builtinAvailableCommands(): AvailableCommand[] {
   ]
 }
 
+/** Whether the adapter runs this prompt itself instead of passing it to pi. */
+export function isBuiltinCommand(prompt: ContentBlock[]): boolean {
+  const { message, images } = promptToPiMessage(prompt)
+  const [command] = message.trim().split(' ', 1)
+  return images.length === 0 && builtinAvailableCommands().some(({ name }) => command === `/${name}`)
+}
+
 /** session/new waits for the command list, so a stalled reply must not hang it. */
 const PI_COMMANDS_TIMEOUT_MS = 5_000
 
@@ -127,6 +142,11 @@ async function listPiCommands(proc: PiRpcProcess): Promise<PiCommand[] | null> {
   } catch {
     return null
   }
+}
+
+/** Built-in commands come first: the adapter handles them before pi sees the prompt. */
+function toSessionCommands(piCommands: PiCommand[] | null, enableSkillCommands: boolean): AvailableCommand[] {
+  return mergeCommands(builtinAvailableCommands(), toAvailableCommands(piCommands ?? [], { enableSkillCommands }))
 }
 
 function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableCommand[] {
@@ -221,7 +241,12 @@ export class PiAcpAgent {
     else session.dispose()
   }
 
-  private async restoreSession(
+  /** Whether session/resume can open this session. */
+  hasSession(sessionId: string): boolean {
+    return this.sessions.maybeGet(sessionId) !== undefined || this.findStoredSession(sessionId) !== null
+  }
+
+  async restoreSession(
     sessionId: string,
     opts?: {
       cwd?: string
@@ -331,6 +356,28 @@ export class PiAcpAgent {
   }
 
   async newSession(params: NewSessionRequest) {
+    const { session, response, availableCommands } = await this.openSession(params)
+
+    // Send the startup info and held output once session/new has returned.
+    setTimeout(() => session.announce(), 0)
+
+    // Advertise slash commands (ACP: available_commands_update)
+    // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
+    // So we must send this *after* the session/new response has been delivered.
+    setTimeout(() => {
+      void (async () => {
+        // Publish real context usage now that the client knows the sessionId (clients ignore
+        // notifications for unknown sessions), so the window size is correct before the first prompt.
+        await session.publishContextUsage()
+        await this.publishAvailableCommands(session.sessionId, availableCommands)
+      })()
+    }, 0)
+
+    return response
+  }
+
+  /** Starts a session whose output is held until the caller announces it to the client. */
+  async openSession(params: NewSessionRequest) {
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
@@ -458,41 +505,19 @@ export class PiAcpAgent {
       }
     }
 
-    // Send the startup info and held output once session/new has returned.
-    setTimeout(() => session.announce(), 0)
-
-    // Advertise slash commands (ACP: available_commands_update)
-    // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
-    // So we must send this *after* the session/new response has been delivered.
-    setTimeout(() => {
-      void (async () => {
-        // Publish real context usage now that the client knows the sessionId (clients ignore
-        // notifications for unknown sessions), so the window size is correct before the first prompt.
-        await session.publishContextUsage()
-        await this.publishAvailableCommands(session.sessionId, piCommands, enableSkillCommands)
-      })()
-    }, 0)
-
-    return response
+    return { session, response, availableCommands: toSessionCommands(piCommands, enableSkillCommands) }
   }
 
-  /** Built-in commands come first: the adapter handles them before pi sees the prompt. */
-  private async publishAvailableCommands(
-    sessionId: string,
-    piCommands: PiCommand[] | null,
-    enableSkillCommands: boolean
-  ): Promise<void> {
+  async listCommands(session: PiAcpSession, enableSkillCommands = getEnableSkillCommands(session.cwd)) {
+    return toSessionCommands(await listPiCommands(session.proc), enableSkillCommands)
+  }
+
+  private async publishAvailableCommands(sessionId: string, availableCommands: AvailableCommand[]): Promise<void> {
     // Sent from a timer after the response, so a client that already left must not crash pi-acp.
     await this.conn
       .sessionUpdate({
         sessionId,
-        update: {
-          sessionUpdate: 'available_commands_update',
-          availableCommands: mergeCommands(
-            builtinAvailableCommands(),
-            toAvailableCommands(piCommands ?? [], { enableSkillCommands })
-          )
-        }
+        update: { sessionUpdate: 'available_commands_update', availableCommands }
       })
       .catch(() => {})
   }
@@ -559,7 +584,10 @@ export class PiAcpAgent {
   }
 
   private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
-    const session = await this.restoreSession(params.sessionId)
+    return this.promptSession(await this.restoreSession(params.sessionId), params)
+  }
+
+  async promptSession(session: PiAcpSession, params: PromptRequest, observer?: TurnObserver): Promise<PromptResponse> {
     this.freshForks.delete(params.sessionId)
 
     const { message, images } = promptToPiMessage(params.prompt)
@@ -998,11 +1026,17 @@ export class PiAcpAgent {
     }
 
     return {
-      stopReason: await session.prompt(commandText(message), images, promptToSessionTitle(params.prompt) ?? undefined)
+      stopReason: await session.prompt(
+        commandText(message),
+        images,
+        promptToSessionTitle(params.prompt) ?? undefined,
+        observer
+      )
     }
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
     this.freshForks.delete(params.sessionId)
     this.sessions.close(params.sessionId)
     return {}
@@ -1014,13 +1048,16 @@ export class PiAcpAgent {
     await session.cancel()
   }
 
-  async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
+  async listSessions(
+    params: ListSessionsRequest,
+    { defaultCwd = this.lastSessionCwd }: { defaultCwd?: string | null } = {}
+  ): Promise<ListSessionsResponse> {
     // ACP: filter by cwd if provided.
     // Zed currently sends `{}` (no cwd), so we default to the last session cwd to
     // emulate pi's `/resume` picker (project-scoped).
     const all = listPiSessions()
 
-    const effectiveCwd = (params as any).cwd ?? this.lastSessionCwd
+    const effectiveCwd = params.cwd ?? defaultCwd
     const filtered = effectiveCwd ? all.filter(s => s.cwd === effectiveCwd) : all
 
     // Cursor-based pagination (opaque cursor). For MVP, we use a simple numeric offset.
@@ -1055,6 +1092,32 @@ export class PiAcpAgent {
     params: LoadSessionRequest | ResumeSessionRequest,
     opts: { replayHistory: boolean }
   ): Promise<LoadSessionResponse> {
+    const enableSkillCommands = getEnableSkillCommands(params.cwd)
+    const { session, response } = await this.attachSession(params, opts)
+
+    // Advertise slash commands after the response so the client knows the session exists.
+    setTimeout(() => {
+      void (async () => {
+        await session.publishContextUsage()
+        await this.publishAvailableCommands(session.sessionId, await this.listCommands(session, enableSkillCommands))
+      })()
+    }, 0)
+
+    return response
+  }
+
+  async attachSession(
+    params: LoadSessionRequest | ResumeSessionRequest,
+    opts: {
+      replayHistory: boolean
+      /** Replay the history of a live session without restarting its pi, and don't close it on failure. */
+      keepLive?: boolean
+      /** Pass on the images of the user's messages. ACP v1 clients get only the text. */
+      replayImages?: boolean
+      /** Called between the replayed history and the updates held meanwhile. */
+      onReplayed?: () => Promise<void>
+    }
+  ): Promise<{ session: PiAcpSession; response: LoadSessionResponse }> {
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
@@ -1070,7 +1133,10 @@ export class PiAcpAgent {
     const freshFork = this.freshForks.delete(params.sessionId)
     const live = this.sessions.maybeGet(params.sessionId)
     const reattach =
-      (!opts.replayHistory || freshFork) && live !== undefined && !live.isClosed && live.cwd === params.cwd
+      (!opts.replayHistory || opts.keepLive || freshFork) &&
+      live !== undefined &&
+      !live.isClosed &&
+      live.cwd === params.cwd
     if (!reattach) this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
@@ -1080,7 +1146,6 @@ export class PiAcpAgent {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
 
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
     const session =
       reattach && live
         ? live
@@ -1111,6 +1176,8 @@ export class PiAcpAgent {
       // `session/load` replays the full conversation history; `session/resume` must not.
       const data = opts.replayHistory ? ((await proc.getMessages()) as any) : null
       const messages = Array.isArray(data?.messages) ? data.messages : []
+      const replay = (update: SessionUpdate, messageKey?: string, images?: ContentBlock[]) =>
+        this.conn.sessionUpdate({ sessionId: session.sessionId, update }, { replayed: true, messageKey, images })
       // A toolResult message carries only the output; the call's arguments live on the assistant
       // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
       const toolInputs = new Map<string, unknown>()
@@ -1120,23 +1187,19 @@ export class PiAcpAgent {
 
         if (role === 'user') {
           const text = normalizePiMessageText(m?.content)
-          if (text) {
-            await this.conn.sessionUpdate({
-              sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'user_message_chunk',
-                content: { type: 'text', text }
-              }
-            })
+          const images = opts.replayImages ? piMessageImages(m?.content) : []
+          if (text || images.length) {
+            const content = { type: 'text' as const, text }
+            await replay({ sessionUpdate: 'user_message_chunk', content }, piMessageKey(m), images)
           }
         }
 
         const customText = displayedCustomMessageText(m)
         if (customText) {
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } }
-          })
+          await replay(
+            { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: customText } },
+            piMessageKey(m)
+          )
         }
 
         if (role === 'assistant') {
@@ -1145,11 +1208,8 @@ export class PiAcpAgent {
               toolInputs.set(block.id, block.arguments)
             }
           }
-          for (const { sessionUpdate, text } of piAssistantReplayChunks(m?.content)) {
-            await this.conn.sessionUpdate({
-              sessionId: session.sessionId,
-              update: { sessionUpdate, content: { type: 'text', text } }
-            })
+          for (const { sessionUpdate, text, contentIndex } of piAssistantReplayChunks(m?.content)) {
+            await replay({ sessionUpdate, content: { type: 'text', text } }, piMessageKey(m, contentIndex))
           }
         }
 
@@ -1162,69 +1222,58 @@ export class PiAcpAgent {
 
           if (isBash) {
             const text = bashResultText(m)
-            await this.conn.sessionUpdate({
-              sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'tool_call',
-                toolCallId,
-                title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
-                kind: 'execute',
-                status: isError ? 'failed' : 'completed',
-                rawInput: toolInput ?? null,
-                content: bashTerminalContent(toolCallId),
-                _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
-              }
+            await replay({
+              sessionUpdate: 'tool_call',
+              toolCallId,
+              title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
+              kind: 'execute',
+              status: isError ? 'failed' : 'completed',
+              rawInput: toolInput ?? null,
+              content: bashTerminalContent(toolCallId),
+              _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
             })
 
-            await this.conn.sessionUpdate({
-              sessionId: session.sessionId,
-              update: {
-                sessionUpdate: 'tool_call_update',
-                toolCallId,
-                status: isError ? 'failed' : 'completed',
-                _meta: {
-                  ...(text ? bashTerminalOutputMeta(toolCallId, text) : {}),
-                  ...bashTerminalExitMeta(toolCallId, bashExitCode(m, isError))
-                }
+            await replay({
+              sessionUpdate: 'tool_call_update',
+              toolCallId,
+              status: isError ? 'failed' : 'completed',
+              _meta: {
+                ...(text ? bashTerminalOutputMeta(toolCallId, text) : {}),
+                ...bashTerminalExitMeta(toolCallId, bashExitCode(m, isError))
               }
             })
             continue
           }
 
           // Create a synthetic ACP tool call to render historic tool usage.
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'tool_call',
-              toolCallId,
-              title: toolName,
-              kind: toToolKind(toolName),
-              status: isError ? 'failed' : 'completed',
-              locations: toToolCallLocations(toolName, toolInput, params.cwd),
-              rawInput: toolInput ?? null,
-              rawOutput: m
-            }
+          await replay({
+            sessionUpdate: 'tool_call',
+            toolCallId,
+            title: toolName,
+            kind: toToolKind(toolName),
+            status: isError ? 'failed' : 'completed',
+            locations: toToolCallLocations(toolName, toolInput, params.cwd),
+            rawInput: toolInput ?? null,
+            rawOutput: m
           })
 
           const text = toolResultToText(m)
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'tool_call_update',
-              toolCallId,
-              status: isError ? 'failed' : 'completed',
-              content: text ? [{ type: 'content', content: { type: 'text', text } }] : null,
-              rawOutput: m
-            }
+          await replay({
+            sessionUpdate: 'tool_call_update',
+            toolCallId,
+            status: isError ? 'failed' : 'completed',
+            content: text ? [{ type: 'content', content: { type: 'text', text } }] : null,
+            rawOutput: m
           })
         }
       }
 
       // pi's own output since the restore, e.g. an extension's session_start message, follows the
       // history; messages the history already showed are not repeated.
+      await opts.onReplayed?.()
       session.announce(messages)
     } catch (err) {
-      this.closeIfCurrent(session)
+      if (!opts.keepLive) this.closeIfCurrent(session)
       throw err
     }
 
@@ -1239,15 +1288,7 @@ export class PiAcpAgent {
       }
     }
 
-    // Advertise slash commands after the response so the client knows the session exists.
-    setTimeout(() => {
-      void (async () => {
-        await session.publishContextUsage()
-        await this.publishAvailableCommands(session.sessionId, await listPiCommands(proc), enableSkillCommands)
-      })()
-    }, 0)
-
-    return response
+    return { session, response }
   }
 
   async unstable_forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
@@ -1314,7 +1355,7 @@ export class PiAcpAgent {
         session.announce()
         void (async () => {
           await session.publishContextUsage()
-          await this.publishAvailableCommands(forkId, await listPiCommands(session.proc), enableSkillCommands)
+          await this.publishAvailableCommands(forkId, await this.listCommands(session, enableSkillCommands))
         })()
       }, 0)
       return { sessionId: forkId, ...configuration }
@@ -1343,6 +1384,7 @@ export class PiAcpAgent {
     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
     this.freshForks.delete(params.sessionId)
     this.sessions.close(params.sessionId)
+    deletePromptLog(params.sessionId)
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
 
@@ -1456,7 +1498,7 @@ function realpathOrNull(path: string): string | null {
   }
 }
 
-async function getSessionConfiguration(
+export async function getSessionConfiguration(
   proc: PiRpcProcess,
   pre?: { state?: any | null; availableModels?: any | null }
 ): Promise<{

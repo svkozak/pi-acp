@@ -20,8 +20,10 @@ Pi RPC mode is effectively single-session, so the adapter maps:
 Use `@agentclientprotocol/sdk`:
 
 - `ndJsonStream(input, output)` to speak ACP over stdio
-- `connectPiAcpAgent(stream)` (`src/acp/connection.ts`) registers `PiAcpAgent`'s handlers on the SDK's `agent()` app
-- Import from `@agentclientprotocol/sdk/unstable`: `session/fork` is not in the stable entrypoint
+- `servePiAcp(stream)` (`src/acp/serve.ts`) routes each connection to ACP v1 or v2, whichever the client asks for
+- `piAcpAgentApp()` (`src/acp/connection.ts`) registers `PiAcpAgent`'s handlers on the SDK's v1 `agent()` app
+- `piAcpV2AgentApp()` (`src/acp/v2/agent.ts`) does the same for v2. It runs the same `PiAcpAgent` and translates its v1 updates in `src/acp/v2/*`, so pi events are handled in one place
+- Import v1 from `@agentclientprotocol/sdk/unstable`: `session/fork` is not in the stable entrypoint. Import v2 from `@agentclientprotocol/sdk/experimental/v2`
 
 ## Implementation constraints / decisions
 
