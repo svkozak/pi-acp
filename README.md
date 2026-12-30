@@ -129,8 +129,11 @@ Point your ACP client to the built `dist/index.js`:
   - When disabled, compliant ACP clients should avoid sending embedded `resource` blocks. If they send them anyway, `pi-acp` still degrades gracefully by converting them into plain-text prompt context.
 - `PI_ACP_THINK_HOLD_MS` (default `200`): some providers send reasoning after the answer has begun. To keep it in the same thinking block, pi-acp holds the start of the answer until no reasoning has arrived for this many milliseconds (at most 5× this long). `0` turns the hold off.
 - `PI_SKIP_VERSION_CHECK=1` (any value) skips the check for a newer pi on npm that runs on every `session/new` (up to ~1 s). `PI_OFFLINE=1` (`true`/`yes`) skips it too. Both are pi's own variables and are passed on to pi, which treats them the same way.
+- `PI_ACP_PI_ARGS` passes extra command-line flags to pi, e.g. `--exclude-tools bash,write --append-system-prompt "Answer in French"`. Quote values that contain spaces.
+  - They apply every time pi starts, also for a reopened session, so `--model` and `--thinking` override what was chosen in the client. Use the client's own defaults for those.
+  - Don't pass flags that pi-acp relies on, such as `--mode`, `--print`, `--session`, `--session-dir` or `--no-session`.
 
-You can add the environment variable in the Zed settings with:
+You can add the environment variables in the Zed settings with:
 
 ```json
   "agent_servers": {

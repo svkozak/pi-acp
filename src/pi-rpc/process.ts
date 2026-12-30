@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
 import { StringDecoder } from 'node:string_decoder'
 import crossSpawn from 'cross-spawn'
+import { splitArgs } from './args.js'
 import { getPiCommand, piNotFoundMessage, resolvePiCommand, shouldUseShellForPiCommand } from './command.js'
 
 export class PiRpcSpawnError extends Error {
@@ -273,6 +274,11 @@ export class PiRpcProcess {
     const args = ['--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
     if (params.fork) args.push('--fork', params.fork.sessionPath, '--session-id', params.fork.sessionId)
+    try {
+      args.push(...splitArgs(process.env.PI_ACP_PI_ARGS ?? ''))
+    } catch (e) {
+      throw new PiRpcSpawnError(`Could not start pi: PI_ACP_PI_ARGS has ${(e as Error).message}.`, { cause: e })
+    }
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
     const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
