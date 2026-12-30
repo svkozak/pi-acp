@@ -87,3 +87,18 @@ test('PiRpcProcess exit error stays plain when pi wrote nothing to stderr', asyn
 
   await assert.rejects(pending, (err: Error) => err.message === 'pi process exited (code=0, signal=null)')
 })
+
+test("PiRpcProcess reports why pi exited to a request sent after pi's stdin closed", async t => {
+  t.mock.method(process.stderr, 'write', () => true)
+  const { proc, stdout, stdin, stderr } = makeProcess()
+  const child = (proc as unknown as { child: EventEmitter }).child
+  t.after(() => stdout.destroy())
+  stdin.destroy()
+
+  const pending = proc.getState()
+  stderr.end('Access is denied.')
+  setTimeout(() => child.emit('exit', 1, null), 20)
+
+  await assert.rejects(pending, { message: 'pi process exited (code=1, signal=null):\nAccess is denied.' })
+  await assert.rejects(proc.getState(), /pi process exited/)
+})

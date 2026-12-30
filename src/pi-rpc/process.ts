@@ -155,6 +155,7 @@ export class PiRpcProcess {
   private readonly stderrTail: string[] = []
   private terminalError: Error | null = null
   private exitHandlers: Array<(error: Error) => void> = []
+  private readonly onStdinError: (error: Error) => void
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
@@ -238,14 +239,15 @@ export class PiRpcProcess {
 
     // pi's last stderr lines usually say why it stopped (e.g. an extension failed to load), so
     // add them to the error. 'exit' can fire before they are read, and a write to pi's closed
-    // stdin can fail before 'exit', so wait briefly for stderr to drain and prefer the exit status.
+    // stdin can fail before 'exit', so wait briefly for both and prefer the exit status.
     let exitReason: string | undefined
     let stdinError: Error | undefined
     let finishing = false
+    const exited = new Promise<unknown>(resolve => child.once('exit', resolve))
     const finishWithStderrTail = () => {
       if (finishing) return
       finishing = true
-      void Promise.race([stderrDrained, delay(STDERR_DRAIN_TIMEOUT_MS)]).then(() => {
+      void Promise.race([Promise.all([exited, stderrDrained]), delay(STDERR_DRAIN_TIMEOUT_MS)]).then(() => {
         const reason = exitReason ?? stdinError?.message ?? 'pi process exited'
         const tail = this.stderrTail.length ? `:\n${this.stderrTail.join('\n')}` : ''
         this.finish(new Error(`${reason}${tail}`, { cause: stdinError }))
@@ -255,10 +257,11 @@ export class PiRpcProcess {
       exitReason = `pi process exited (code=${code}, signal=${signal})`
       finishWithStderrTail()
     })
-    child.stdin.on('error', err => {
-      stdinError = err
+    this.onStdinError = err => {
+      stdinError ??= err
       finishWithStderrTail()
-    })
+    }
+    child.stdin.on('error', this.onStdinError)
     child.on('error', err => this.finish(err))
   }
 
@@ -587,12 +590,10 @@ export class PiRpcProcess {
     return new Promise<void>((resolve, reject) => {
       try {
         this.child.stdin.write(line, error => {
-          if (error) {
-            reject(error)
-            return
-          }
-
-          resolve()
+          if (!error) return resolve()
+          // A stdin that is already destroyed reports this only here, without an 'error' event.
+          this.onStdinError(error)
+          this.onExit(reject)
         })
       } catch (error: unknown) {
         reject(error)
