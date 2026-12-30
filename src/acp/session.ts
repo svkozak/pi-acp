@@ -64,6 +64,8 @@ export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
 
 type PendingTurn = {
   modelStarted: boolean
+  // Cancelled before pi reported a run. pi ignores an abort while it still prepares one.
+  abortOnStart?: boolean
   title?: string
   // pi reported agent_settled; a later agent_start is a run pi started on its own.
   piSettled?: boolean
@@ -614,6 +616,7 @@ export class PiAcpSession {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
     this.cancelCount++
+    if (this.pendingTurn && !this.pendingTurn.modelStarted) this.pendingTurn.abortOnStart = true
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
@@ -1454,8 +1457,13 @@ export class PiAcpSession {
       }
 
       case 'agent_start': {
-        if (this.pendingTurn && !this.pendingTurn.piSettled) this.pendingTurn.modelStarted = true
-        else {
+        if (this.pendingTurn && !this.pendingTurn.piSettled) {
+          this.pendingTurn.modelStarted = true
+          if (this.pendingTurn.abortOnStart) {
+            this.pendingTurn.abortOnStart = false
+            void this.proc.abort().catch(() => {})
+          }
+        } else {
           this.untrackedRun = true
           // A cancel before this run doesn't apply to it; a settling turn still needs its cancelled reason.
           if (!this.pendingTurn) this.cancelRequested = false
