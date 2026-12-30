@@ -71,3 +71,13 @@ export function isSavedCustomMessage(saved: unknown, live: unknown): boolean {
     normalizePiMessageText(s.content) === normalizePiMessageText(l.content)
   )
 }
+
+/**
+ * ACP message ID for a pi message. pi keeps a message's timestamp from the moment it starts, so the
+ * ID is the same while streaming and on every reload. Forks copy messages with their timestamps, so
+ * the session is part of the ID.
+ */
+export function piMessageId(sessionId: string, message: unknown): string {
+  const { role, timestamp } = (message ?? {}) as { role?: unknown; timestamp?: unknown }
+  return typeof timestamp === 'number' ? `${sessionId}-${String(role)}-${timestamp}` : crypto.randomUUID()
+}
