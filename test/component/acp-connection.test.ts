@@ -46,7 +46,6 @@ const routes = [
   [session.list, 'listSessions', { cwd }, { sessions: [] }],
   [session.close, 'closeSession', { sessionId }, {}],
   [session.delete, 'deleteSession', { sessionId }, {}],
-  [session.setMode, 'setSessionMode', { sessionId, modeId: 'high' }, {}],
   [
     session.setConfigOption,
     'setSessionConfigOption',

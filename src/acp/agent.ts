@@ -20,8 +20,6 @@ import {
   type SessionInfo,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
-  type SetSessionModeRequest,
-  type SetSessionModeResponse,
   type DeleteSessionRequest,
   type DeleteSessionResponse,
   type ForkSessionRequest,
@@ -430,7 +428,7 @@ export class PiAcpAgent {
       this.cleanupFailedNewSession(session.sessionId, state)
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
     }
-    const { configOptions, models, modes } = configuration
+    const { configOptions, models } = configuration
     const piCommands = await piCommandsPromise
 
     const piVersion = await piVersionPromise
@@ -455,7 +453,6 @@ export class PiAcpAgent {
       sessionId: session.sessionId,
       configOptions,
       models,
-      modes,
       _meta: {
         piAcp: {
           startupInfo: preludeText || null
@@ -1102,7 +1099,7 @@ export class PiAcpAgent {
       if (!reattach) this.closeIfCurrent(session)
       throw err
     }
-    const { configOptions, models, modes } = configuration
+    const { configOptions, models } = configuration
 
     // Replay full conversation history (session/load only). A session left unannounced would never
     // show output, so a failure here closes it.
@@ -1249,7 +1246,6 @@ export class PiAcpAgent {
     const response = {
       configOptions,
       models,
-      modes,
       _meta: {
         piAcp: {
           startupInfo: null
@@ -1393,21 +1389,6 @@ export class PiAcpAgent {
     await session.publishContextUsage()
   }
 
-  async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
-    const session = await this.restoreSession(params.sessionId)
-
-    const mode = params.modeId
-    if (typeof mode !== 'string' || mode.length === 0) {
-      throw RequestError.invalidParams('Expected nonempty string modeId')
-    }
-
-    await session.proc.setThinkingLevel(mode)
-
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
-
-    return {}
-  }
-
   async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
     const session = await this.restoreSession(params.sessionId)
     const configId = String(params.configId)
@@ -1437,33 +1418,18 @@ export class PiAcpAgent {
   }
 }
 
-async function getThinkingState(
-  proc: PiRpcProcess,
-  pre?: { state?: any | null }
-): Promise<{
-  availableModes: Array<{
-    id: string
-    name: string
-    description?: string | null
-  }>
-  currentModeId: string
-}> {
+type ThinkingState = { currentLevel: string; availableLevels: string[] }
+
+async function getThinkingState(proc: PiRpcProcess, pre?: { state?: any | null }): Promise<ThinkingState> {
   const state = pre?.state ?? (await proc.getState())
-  const available = await proc.getAvailableThinkingLevels()
-  const current: unknown =
+  const availableLevels = await proc.getAvailableThinkingLevels()
+  const currentLevel: unknown =
     state && typeof state === 'object' && 'thinkingLevel' in state ? state.thinkingLevel : undefined
-  if (typeof current !== 'string' || current.length === 0 || !available.includes(current)) {
+  if (typeof currentLevel !== 'string' || currentLevel.length === 0 || !availableLevels.includes(currentLevel)) {
     throw new Error('pi returned a thinking level absent from available levels')
   }
 
-  return {
-    currentModeId: current,
-    availableModes: available.map(id => ({
-      id,
-      name: `Thinking: ${id}`,
-      description: null
-    }))
-  }
+  return { currentLevel, availableLevels }
 }
 
 function realpathOrNull(path: string): string | null {
@@ -1483,22 +1449,16 @@ async function getSessionConfiguration(
     availableModels: AdvertisedModel[]
     currentModelId: string
   } | null
-  modes: {
-    availableModes: Array<{
-      id: string
-      name: string
-      description?: string | null
-    }>
-    currentModeId: string
-  }
 }> {
   const state = pre?.state ?? (await proc.getState())
-  const [models, modes] = await Promise.all([getModelState(proc, { ...pre, state }), getThinkingState(proc, { state })])
+  const [models, thinking] = await Promise.all([
+    getModelState(proc, { ...pre, state }),
+    getThinkingState(proc, { state })
+  ])
 
   return {
-    configOptions: buildConfigOptions({ models, modes }),
-    models,
-    modes
+    configOptions: buildConfigOptions({ models, thinking }),
+    models
   }
 }
 
@@ -1507,14 +1467,7 @@ function buildConfigOptions(state: {
     availableModels: AdvertisedModel[]
     currentModelId: string
   } | null
-  modes: {
-    availableModes: Array<{
-      id: string
-      name: string
-      description?: string | null
-    }>
-    currentModeId: string
-  }
+  thinking: ThinkingState
 }): SessionConfigOption[] {
   const configOptions: SessionConfigOption[] = [
     {
@@ -1523,11 +1476,11 @@ function buildConfigOptions(state: {
       category: 'thought_level',
       name: 'Thinking',
       description: 'Set the reasoning effort for this session',
-      currentValue: state.modes.currentModeId,
-      options: state.modes.availableModes.map(mode => ({
-        value: mode.id,
-        name: mode.name,
-        description: mode.description ?? null
+      currentValue: state.thinking.currentLevel,
+      options: state.thinking.availableLevels.map(level => ({
+        value: level,
+        name: `Thinking: ${level}`,
+        description: null
       }))
     }
   ]
@@ -1637,12 +1590,8 @@ async function emitConfigOptionsUpdate(
   sessionId: string,
   proc: PiRpcProcess
 ): Promise<SessionConfigOption[]> {
-  const { configOptions, modes } = await getSessionConfiguration(proc)
+  const { configOptions } = await getSessionConfiguration(proc)
 
-  await conn.sessionUpdate({
-    sessionId,
-    update: { sessionUpdate: 'current_mode_update', currentModeId: modes.currentModeId }
-  })
   await conn.sessionUpdate({
     sessionId,
     update: {
