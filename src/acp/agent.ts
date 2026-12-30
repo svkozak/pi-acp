@@ -33,7 +33,7 @@ import { SessionManager, toToolCallLocations, toToolCallTitle, toToolKind, type 
 import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
-import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
+import { compareSessionOrder, listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import {
   displayedCustomMessageText,
   piAssistantReplayChunks,
@@ -151,16 +151,45 @@ import { fileURLToPath } from 'node:url'
 
 const pkg = readNearestPackageJson(import.meta.url)
 
+const LIST_PAGE_SIZE = 50
+const MAX_SAVED_LISTS = 8
+
+/**
+ * Names the list being paged and the last session sent. If the list is no longer saved, a new scan
+ * continues after that session, so cursors don't expire.
+ */
+type ListCursor = { list: string; cwd: string | null; updatedAt: string | null; sessionId: string }
+
+function encodeListCursor(cursor: ListCursor): string {
+  return Buffer.from(JSON.stringify(cursor)).toString('base64url')
+}
+
+function decodeListCursor(value: string): ListCursor {
+  try {
+    const { list, cwd, updatedAt, sessionId } = JSON.parse(Buffer.from(value, 'base64url').toString()) as ListCursor
+    const isValid =
+      [list, sessionId].every(field => typeof field === 'string') &&
+      [cwd, updatedAt].every(field => field === null || typeof field === 'string')
+    if (isValid) return { list, cwd, updatedAt, sessionId }
+  } catch {
+    // not a cursor of ours
+  }
+  throw RequestError.invalidParams('Invalid session list cursor')
+}
+
 export class PiAcpAgent {
   private readonly conn: AcpClient
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
   private readonly freshForks = new Set<string>()
+  // Lists being paged, so sessions that change meanwhile are neither skipped nor repeated.
+  private readonly savedLists = new Map<string, SessionInfo[]>()
 
   dispose(): void {
     this.sessions.disposeAll()
     this.freshForks.clear()
+    this.savedLists.clear()
   }
 
   // Remember recent session cwd and use it as the default filter.
@@ -1020,31 +1049,30 @@ export class PiAcpAgent {
   }
 
   async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
-    // ACP: filter by cwd if provided.
-    // Zed currently sends `{}` (no cwd), so we default to the last session cwd to
-    // emulate pi's `/resume` picker (project-scoped).
-    const all = listPiSessions()
+    const after = params.cursor == null ? null : decodeListCursor(params.cursor)
+    if (after && params.cwd != null && params.cwd !== after.cwd) {
+      throw RequestError.invalidParams('The session list cursor belongs to another cwd')
+    }
 
-    const effectiveCwd = (params as any).cwd ?? this.lastSessionCwd
-    const filtered = effectiveCwd ? all.filter(s => s.cwd === effectiveCwd) : all
+    // Zed omits cwd, so default to the active project, like pi's `/resume` picker.
+    const cwd = after ? after.cwd : (params.cwd ?? this.lastSessionCwd)
+    const saved = after ? this.savedLists.get(after.list) : undefined
+    const list = after && saved ? after.list : crypto.randomUUID()
+    const all: SessionInfo[] =
+      saved ?? listPiSessions(cwd).map(({ sessionId, cwd, title, updatedAt }) => ({ sessionId, cwd, title, updatedAt }))
 
-    // Cursor-based pagination (opaque cursor). For MVP, we use a simple numeric offset.
-    // If cursor is invalid, treat as 0.
-    const offset = params.cursor ? Number.parseInt(params.cursor, 10) : 0
-    const start = Number.isFinite(offset) && offset > 0 ? offset : 0
-
-    const PAGE_SIZE = 50
-    const page = filtered.slice(start, start + PAGE_SIZE)
-
-    const sessions: SessionInfo[] = page.map(s => ({
-      sessionId: s.sessionId,
-      cwd: s.cwd,
-      title: s.title,
-      updatedAt: s.updatedAt
-    }))
-
-    const nextCursor = start + PAGE_SIZE < filtered.length ? String(start + PAGE_SIZE) : null
-
+    const next = after ? all.findIndex(s => compareSessionOrder(s, after) > 0) : 0
+    const start = next === -1 ? all.length : next
+    const sessions = all.slice(start, start + LIST_PAGE_SIZE)
+    const last = sessions.at(-1)
+    let nextCursor: string | null = null
+    if (last && start + sessions.length < all.length) {
+      nextCursor = encodeListCursor({ list, cwd, updatedAt: last.updatedAt ?? null, sessionId: last.sessionId })
+      this.savedLists.delete(list)
+      this.savedLists.set(list, all)
+      const [oldest] = this.savedLists.keys()
+      if (this.savedLists.size > MAX_SAVED_LISTS && oldest) this.savedLists.delete(oldest)
+    }
     return { sessions, nextCursor, _meta: {} }
   }
 
@@ -1360,6 +1388,12 @@ export class PiAcpAgent {
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
     this.freshForks.delete(params.sessionId)
+    for (const [list, sessions] of this.savedLists) {
+      this.savedLists.set(
+        list,
+        sessions.filter(s => s.sessionId !== params.sessionId)
+      )
+    }
     this.sessions.close(params.sessionId)
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
