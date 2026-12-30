@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { mkdtempSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiAcpSession } from '../../src/acp/session.js'
@@ -210,4 +210,77 @@ test('PiAcpSession: emits write diff content for new files on completion', async
   assert.equal(diff.path, 'new.txt')
   assert.equal(diff.oldText, null)
   assert.equal(diff.newText, 'created\n')
+})
+
+test(
+  'PiAcpSession: skips diff snapshot on FIFO and symlink-to-FIFO without blocking the event loop',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-acp-diff-fifo-'))
+    const fifoPath = join(dir, 'pipe.fifo')
+    execFileSync('mkfifo', [fifoPath])
+    const linkPath = join(dir, 'link.txt')
+    symlinkSync(fifoPath, linkPath)
+
+    const { conn, proc } = createSession(dir)
+
+    for (const [idx, target] of ['pipe.fifo', 'link.txt'].entries()) {
+      const toolCallId = `fifo-${idx}`
+      proc.emit({
+        type: 'tool_execution_start',
+        toolCallId,
+        toolName: 'write',
+        args: { path: target, content: 'ignored' }
+      })
+      proc.emit({
+        type: 'tool_execution_end',
+        toolCallId,
+        isError: false,
+        result: { content: [{ type: 'text', text: 'fallback text' }] }
+      })
+    }
+
+    await new Promise(r => setTimeout(r, 0))
+
+    for (const idx of [0, 1]) {
+      const end = completedToolUpdate(conn, `fifo-${idx}`)
+      assert.ok(end, `expected completed update for fifo-${idx}`)
+      const content = (end.update as any).content as any[] | undefined
+      assert.equal(
+        content?.some(c => c.type === 'diff'),
+        false,
+        'expected no structured diff for non-regular file'
+      )
+      assert.equal(content?.[0]?.type, 'content')
+      assert.equal(content?.[0]?.content?.text, 'fallback text')
+    }
+  }
+)
+
+test('PiAcpSession: sends text instead of a diff that would exceed the client message limit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-acp-diff-large-'))
+  const { conn, proc } = createSession(dir)
+
+  // Same file size, but each quote takes two bytes once encoded.
+  for (const [toolCallId, char] of [
+    ['fits', 'a'],
+    ['too-large', '"']
+  ]) {
+    const file = join(dir, toolCallId)
+    const text = char.repeat(8 * 1024 * 1024)
+    writeFileSync(file, text)
+    proc.emit({ type: 'tool_execution_start', toolCallId, toolName: 'write', args: { path: toolCallId } })
+    writeFileSync(file, text + '\n')
+    proc.emit({
+      type: 'tool_execution_end',
+      toolCallId,
+      isError: false,
+      result: { content: [{ type: 'text', text: 'wrote file' }] }
+    })
+  }
+  await new Promise(r => setTimeout(r, 0))
+
+  const contentType = (id: string) => (completedToolUpdate(conn, id)?.update as any)?.content?.[0]?.type
+  assert.equal(contentType('fits'), 'diff')
+  assert.equal(contentType('too-large'), 'content')
 })

@@ -9,7 +9,7 @@ import type {
 } from '@agentclientprotocol/sdk/unstable'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClient } from './connection.js'
-import { readFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
   PiRpcProcess,
@@ -34,6 +34,23 @@ import {
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import { displayedCustomMessageText, isSavedCustomMessage, piMessageId } from './translate/pi-messages.js'
+
+// ACP SDK clients drop the connection on messages over 32 MiB by default. Leave room for the rest
+// of the message.
+const MAX_DIFF_BYTES = 31 * 1024 * 1024
+
+/**
+ * The text to diff, null if the file doesn't exist, or undefined if it can't be diffed. Reading a
+ * named pipe would block every session, so only regular files are read.
+ */
+function readDiffText(path: string): string | null | undefined {
+  try {
+    const stats = statSync(path)
+    return stats.isFile() && stats.size <= MAX_DIFF_BYTES ? readFileSync(path, 'utf8') : undefined
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined
+  }
+}
 
 type SessionCreateParams = {
   cwd: string
@@ -1212,25 +1229,18 @@ export class PiAcpSession {
 
         // Capture pre-mutation file contents so we can emit a structured ACP diff.
         const isFileMutation = toolName === 'edit' || toolName === 'write'
-        let snapshotOldText: string | null | undefined
         if (isFileMutation) {
           this.fileMutationToolCallIds.add(toolCallId)
           const p = getToolPath(args)
           if (p) {
-            try {
-              const abs = isAbsolute(p) ? p : resolvePath(this.cwd, p)
-              snapshotOldText = readFileSync(abs, 'utf8')
-              this.fileSnapshots.set(toolCallId, { path: p, oldText: snapshotOldText })
-
-              if (toolName === 'edit') {
-                for (const needle of getEditOldTexts(args)) {
-                  line = findUniqueLineNumber(snapshotOldText, needle)
-                  if (typeof line === 'number') break
-                }
+            const abs = isAbsolute(p) ? p : resolvePath(this.cwd, p)
+            const oldText = readDiffText(abs)
+            if (oldText !== undefined) this.fileSnapshots.set(toolCallId, { path: p, oldText })
+            if (oldText && toolName === 'edit') {
+              for (const needle of getEditOldTexts(args)) {
+                line = findUniqueLineNumber(oldText, needle)
+                if (typeof line === 'number') break
               }
-            } catch {
-              snapshotOldText = null
-              this.fileSnapshots.set(toolCallId, { path: p, oldText: null })
             }
           }
         }
@@ -1317,22 +1327,14 @@ export class PiAcpSession {
         let hasStructuredDiff = false
 
         if (!isError && snapshot) {
-          try {
-            const abs = isAbsolute(snapshot.path) ? snapshot.path : resolvePath(this.cwd, snapshot.path)
-            const newText = readFileSync(abs, 'utf8')
-            if (snapshot.oldText === null || newText !== snapshot.oldText) {
+          const abs = isAbsolute(snapshot.path) ? snapshot.path : resolvePath(this.cwd, snapshot.path)
+          const newText = readDiffText(abs)
+          if (typeof newText === 'string' && newText !== snapshot.oldText) {
+            const diff: ToolCallContent = { type: 'diff', path: snapshot.path, oldText: snapshot.oldText, newText }
+            if (Buffer.byteLength(JSON.stringify(diff)) <= MAX_DIFF_BYTES) {
               hasStructuredDiff = true
-              content = [
-                {
-                  type: 'diff',
-                  path: snapshot.path,
-                  oldText: snapshot.oldText,
-                  newText
-                }
-              ]
+              content = [diff]
             }
-          } catch {
-            // ignore; fall back to text only
           }
         }
 
