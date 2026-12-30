@@ -124,7 +124,7 @@ export type PiSessionStats = {
   contextUsage?: PiContextUsage | null
 }
 
-type SpawnParams = {
+export type SpawnParams = {
   cwd: string
   /** Optional override for `pi` executable name/path */
   piCommand?: string
@@ -134,6 +134,8 @@ type SpawnParams = {
   sessionPath?: string
   /** If set, pi copies this session file into a new session with the given id (`--fork --session-id`). */
   fork?: { sessionPath: string; sessionId: string }
+  /** An extension to load besides the user's own. */
+  extensionPath?: string
 }
 
 const STARTUP_TIMEOUT_MS = 60_000
@@ -274,6 +276,7 @@ export class PiRpcProcess {
     const args = ['--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
     if (params.fork) args.push('--fork', params.fork.sessionPath, '--session-id', params.fork.sessionId)
+    if (params.extensionPath) args.push('--extension', params.extensionPath)
     try {
       args.push(...splitArgs(process.env.PI_ACP_PI_ARGS ?? ''))
     } catch (e) {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { realpathSync } from 'node:fs'
-import { mkdtemp, mkdir, writeFile, rm, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,7 +36,7 @@ function deferred() {
   return { promise, resolve }
 }
 
-async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
+async function client(t, root, pi, entry, providerUrl, projectTrusted = false, mcpServers = []) {
   const directory = await mkdtemp(join(root, 'case-'))
   const home = join(directory, 'home')
   const agent = join(directory, 'agent')
@@ -151,7 +151,7 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
     clientCapabilities: {},
     clientInfo: { name: 'pi-regression', version: '1' }
   })
-  const { sessionId } = await request('session/new', { cwd: workspace, mcpServers: [] })
+  const { sessionId } = await request('session/new', { cwd: workspace, mcpServers })
   return {
     updates,
     permissions,
@@ -250,6 +250,30 @@ test('real Pi 1.8.0 prompt completion over ACP', { timeout: 600_000 }, async t =
       assert.ok(acp.updates.some(update => update.content?.text?.includes('hello from local provider')))
     })
   }
+  await t.test('pi connects to the MCP servers of the client', async t => {
+    const script = join(root, 'mcp-server.cjs')
+    const log = join(root, 'mcp-server.log')
+    // pi would expand $HOME if the value were not passed on literally.
+    const token = 'secret$HOME'
+    await writeFile(
+      script,
+      `process.stdin.once('data', data => require('node:fs').writeFileSync(${JSON.stringify(log)}, process.env.TOKEN + data))`
+    )
+    const mcpServer = {
+      name: 'my server',
+      command: process.execPath,
+      args: [script],
+      env: [{ name: 'TOKEN', value: token }]
+    }
+    await client(t, root, pi, entry, url, false, [mcpServer])
+    let received = ''
+    for (let i = 0; i < 100 && !received; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      received = await readFile(log, 'utf8').catch(() => '')
+    }
+    assert.ok(received.startsWith(token + '{'), received)
+    assert.match(received, /"method":"initialize"/)
+  })
   await t.test('trusted project loads its project extension', async t => {
     const acp = await client(t, root, pi, entry, url, true)
     assert.equal((await acp.prompt('project-probe')).stopReason, 'end_turn')

@@ -9,6 +9,12 @@ import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
 class HistoryPiProcess extends FakePiRpcProcess {
+  commands: Array<{ name: string; source: string }> = []
+
+  async getCommands() {
+    return { commands: this.commands }
+  }
+
   override async getState() {
     return { thinkingLevel: 'medium' }
   }
@@ -88,4 +94,40 @@ test('session/resume of a running session keeps its pi process and the turn in p
   assert.equal((await running).stopReason, 'end_turn')
   assert.equal(spawn.mock.callCount(), 1)
   assert.equal(proc.abortCount, 0)
+})
+
+const server = (name: string) => ({ name, command: '/bin/server', args: [], env: [{ name: 'TOKEN', value: 'secret' }] })
+
+test('session/resume gives a running session its new MCP servers', async t => {
+  const { root, agent, proc, spawn } = setup(t)
+  const prompt = t.mock.method(proc, 'prompt')
+  proc.commands = [{ name: 'pi-acp-mcp-servers', source: 'extension' }]
+  const resume = (names: string[]) =>
+    agent.resumeSession({ sessionId: 'resumed', cwd: root, mcpServers: names.map(server) })
+
+  await resume(['a'])
+  await resume(['a'])
+  await resume(['b'])
+  assert.deepEqual(
+    prompt.mock.calls.map(call => String(call.arguments[0]).match(/"name":"(.)"/)?.[1]),
+    ['a', 'b']
+  )
+  assert.equal(spawn.mock.callCount(), 1)
+})
+
+test('MCP servers are never sent to a pi without the bridge, and do not interrupt its turn', async t => {
+  const { root, agent, proc, spawn } = setup(t)
+  const prompt = t.mock.method(proc, 'prompt')
+  await agent.resumeSession({ sessionId: 'resumed', cwd: root, mcpServers: [] })
+  const running = agent.prompt({ sessionId: 'resumed', prompt: [{ type: 'text', text: 'work' }] })
+  await new Promise(resolve => setImmediate(resolve))
+
+  await agent.resumeSession({ sessionId: 'resumed', cwd: root, mcpServers: [server('a')] })
+  assert.equal(spawn.mock.callCount(), 1)
+  proc.emit({ type: 'agent_settled' })
+  assert.equal((await running).stopReason, 'end_turn')
+
+  await agent.resumeSession({ sessionId: 'resumed', cwd: root, mcpServers: [server('a')] })
+  assert.equal(spawn.mock.callCount(), 2)
+  assert.equal(JSON.stringify(prompt.mock.calls.map(call => call.arguments)).includes('secret'), false)
 })

@@ -1,7 +1,7 @@
 import { defineConfig } from 'tsup'
 
 export default defineConfig({
-  entry: ['src/index.ts'],
+  entry: { index: 'src/index.ts', 'pi-mcp-bridge': 'src/acp/pi-mcp-bridge.ts' },
   format: ['esm'],
   platform: 'node',
   target: 'node22',
