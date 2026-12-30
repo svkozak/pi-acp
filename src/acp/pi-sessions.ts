@@ -1,18 +1,8 @@
-import {
-  readdirSync,
-  readFileSync,
-  statSync,
-  fstatSync,
-  openSync,
-  readSync,
-  closeSync,
-  existsSync,
-  type Stats
-} from 'node:fs'
-import { join, resolve, isAbsolute } from 'node:path'
+import { readdirSync, statSync, fstatSync, openSync, readSync, closeSync, type Stats } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { promptToSessionTitle } from './translate/prompt.js'
-import { expandHome, getAgentDir } from './pi-settings.js'
+import { expandHome, getAgentDir, getSessionDirSetting } from './pi-settings.js'
 
 export type PiSessionListItem = {
   sessionId: string
@@ -26,27 +16,10 @@ const DEFAULT_TAIL_BYTES = 256 * 1024
 const DEFAULT_HEAD_BYTES = 64 * 1024
 const SESSION_INFO_MARKER = '"session_info"'
 
-function readSessionDirFromSettings(agentDir: string): string | null {
-  const settingsPath = join(agentDir, 'settings.json')
-  try {
-    if (!existsSync(settingsPath)) return null
-    const raw = readFileSync(settingsPath, 'utf8')
-    const data = JSON.parse(raw) as unknown
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return null
-
-    const sessionDir = (data as Record<string, unknown>).sessionDir
-    if (typeof sessionDir !== 'string' || !sessionDir.trim()) return null
-
-    const dir = expandHome(sessionDir)
-    return isAbsolute(dir) ? dir : resolve(agentDir, dir)
-  } catch {
-    return null
-  }
-}
-
-export function getPiSessionsDir(): string {
-  const agentDir = getAgentDir()
-  return readSessionDirFromSettings(agentDir) ?? join(agentDir, 'sessions')
+/** Where pi keeps the sessions of a project. pi runs in the project, so relative paths start there. */
+export function getPiSessionsDir(cwd?: string | null): string {
+  const dir = process.env.PI_CODING_AGENT_SESSION_DIR || getSessionDirSetting(cwd)
+  return dir ? resolve(cwd ?? process.cwd(), expandHome(dir)) : join(getAgentDir(), 'sessions')
 }
 
 function walkJsonlFiles(dir: string, out: string[]) {
@@ -281,7 +254,8 @@ function readSessionHeader(
   return { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, item, complete: false }
 }
 
-let listCache = new Map<string, CachedSessionListItem>()
+// By sessions directory, then file.
+const listCaches = new Map<string, Map<string, CachedSessionListItem>>()
 
 function isUnchanged(cached: CachedSessionListItem, st: Stats): boolean {
   return (
@@ -299,7 +273,10 @@ export function compareSessionOrder(a: SessionOrderKey, b: SessionOrderKey): num
 }
 
 export function listPiSessions(cwd?: string | null): PiSessionListItem[] {
-  const sessionsDir = getPiSessionsDir()
+  return scanSessions(getPiSessionsDir(cwd), cwd)
+}
+
+function scanSessions(sessionsDir: string, cwd?: string | null): PiSessionListItem[] {
   const files: string[] = []
   walkJsonlFiles(sessionsDir, files)
 
@@ -314,7 +291,7 @@ export function listPiSessions(cwd?: string | null): PiSessionListItem[] {
       continue
     }
 
-    const previous = listCache.get(file)
+    const previous = listCaches.get(sessionsDir)?.get(file)
     let entry = previous && isUnchanged(previous, st) ? previous : undefined
     let fd: number | undefined
     try {
@@ -345,14 +322,18 @@ export function listPiSessions(cwd?: string | null): PiSessionListItem[] {
       }
     }
   }
-  listCache = nextCache
+  listCaches.set(sessionsDir, nextCache)
 
   return items.sort(compareSessionOrder)
 }
 
-export function findPiSession(sessionId: string): PiSessionListItem | null {
-  const all = listPiSessions()
-  return all.find(s => s.sessionId === sessionId) ?? null
+/** Looks where the project keeps its sessions, then in every directory listed so far. */
+export function findPiSession(sessionId: string, cwd?: string | null): PiSessionListItem | null {
+  for (const dir of new Set([getPiSessionsDir(cwd), ...listCaches.keys()])) {
+    const found = scanSessions(dir).find(s => s.sessionId === sessionId)
+    if (found) return found
+  }
+  return null
 }
 
 export function findPiSessionFile(sessionId: string): string | null {

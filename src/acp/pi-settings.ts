@@ -27,13 +27,17 @@ function readJsonFile(path: string): Record<string, unknown> {
   }
 }
 
-function getMergedSettings(cwd: string): Record<string, unknown> {
+function getMergedSettings(cwd?: string | null): Record<string, unknown> {
   const globalSettingsPath = join(getAgentDir(), 'settings.json')
-  const projectSettingsPath = resolve(cwd, '.pi', 'settings.json')
 
   const global = readJsonFile(globalSettingsPath)
-  const project = readJsonFile(projectSettingsPath)
+  const project = cwd ? readJsonFile(resolve(cwd, '.pi', 'settings.json')) : {}
   return deepMerge(global, project)
+}
+
+export function getSessionDirSetting(cwd?: string | null): string | null {
+  const { sessionDir } = getMergedSettings(cwd)
+  return typeof sessionDir === 'string' && sessionDir.trim() ? sessionDir : null
 }
 
 /**

@@ -7,4 +7,5 @@ import { join } from 'node:path'
 const home = mkdtempSync(join(tmpdir(), 'pi-acp-test-home-'))
 process.env.HOME = home
 process.env.USERPROFILE = home
+delete process.env.PI_CODING_AGENT_SESSION_DIR
 process.on('exit', () => rmSync(home, { recursive: true, force: true }))
