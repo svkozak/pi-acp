@@ -61,6 +61,47 @@ test('PiAcpSession: held extension messages the replayed history showed are not 
   assert.deepEqual(texts, ['Extension "/ext/a.ts" error: boom', 'welcome', 'after the history read'])
 })
 
+test('PiAcpSession: RPC text widgets are scoped, ordered and not transcript content', async () => {
+  const proc = new FakePiRpcProcess()
+  const output: unknown[] = []
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as unknown as PiRpcProcess,
+    conn: Object.assign(new FakeAgentSideConnection(), {
+      notify: async (method: string, params: Record<string, unknown>) => {
+        output.push({ method, params })
+      },
+      sessionUpdate: async () => {
+        output.push('transcript')
+      }
+    }),
+    announced: false
+  })
+  const widget = (widgetKey: string, widgetLines?: unknown, widgetPlacement?: string) =>
+    proc.emit({ type: 'extension_ui_request', id: 'ui', method: 'setWidget', widgetKey, widgetLines, widgetPlacement })
+  widget('a', ['first'])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(output, [])
+  session.announce()
+  widget('b', ['other'], 'belowEditor')
+  widget('a', ['replacement'])
+  widget('a', [false])
+  widget('a')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(
+    output,
+    [
+      { sessionId: 's1', key: 'a', lines: ['first'], placement: 'aboveEditor' },
+      { sessionId: 's1', key: 'b', lines: ['other'], placement: 'belowEditor' },
+      { sessionId: 's1', key: 'a', lines: ['replacement'], placement: 'aboveEditor' },
+      { sessionId: 's1', key: 'a', lines: null, placement: 'aboveEditor' }
+    ].map(params => ({ method: '_io.github.svkozak.pi-acp/widget', params }))
+  )
+  assert.deepEqual(proc.extensionUiResponses, [])
+})
+
 test('PiAcpSession: an extension dialog waits until the client knows the session', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()

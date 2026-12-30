@@ -380,7 +380,9 @@ export class PiAcpSession {
   private startupInfo: string | null = null
   private announced: boolean
   // `customMessage`: the pi message behind the update, which a session/load replay may already have shown.
-  private readonly heldUpdates: Array<{ update: SessionUpdate; customMessage?: unknown }> = []
+  private readonly heldUpdates: Array<
+    { update: SessionUpdate; customMessage?: unknown } | { method: string; params: Record<string, unknown> }
+  > = []
   private readonly announcedSignal: { promise: Promise<void>; resolve: () => void } = (() => {
     let resolve = () => {}
     const promise = new Promise<void>(r => (resolve = r))
@@ -703,7 +705,12 @@ export class PiAcpSession {
     this.announced = true
     this.sendStartupInfoIfPending()
     const replayed = [...replayedHistory]
-    for (const { update, customMessage } of this.heldUpdates.splice(0)) {
+    for (const held of this.heldUpdates.splice(0)) {
+      if ('method' in held) {
+        this.emitNotification(held.method, held.params)
+        continue
+      }
+      const { update, customMessage } = held
       const saved = customMessage ? replayed.findIndex(m => isSavedCustomMessage(m, customMessage)) : -1
       if (saved === -1) this.emitImmediate(update)
       else replayed.splice(saved, 1)
@@ -717,16 +724,16 @@ export class PiAcpSession {
       this.heldUpdates.push({ update, customMessage })
       return
     }
-    // Serialize update delivery.
+    this.enqueueDelivery(() => this.conn.sessionUpdate({ sessionId: this.sessionId, update }))
+  }
+
+  private enqueueDelivery(deliver: () => Promise<void>): void {
     this.emitQueueDepth += 1
     this.lastEmit = this.lastEmit
       .then(async () => {
         if (this.disposed) return
         const startedAt = Date.now()
-        await this.conn.sessionUpdate({
-          sessionId: this.sessionId,
-          update
-        })
+        await deliver()
         const elapsed = Date.now() - startedAt
         this.deliveryLatencyMs =
           this.deliveryLatencyMs === null ? elapsed : this.deliveryLatencyMs * 0.75 + elapsed * 0.25
@@ -798,6 +805,16 @@ export class PiAcpSession {
     if (!this.deltaFlushTimer) {
       this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs())
     }
+  }
+
+  private emitNotification(method: string, params: Record<string, unknown>): void {
+    if (this.disposed || !this.conn.notify) return
+    this.flushDeltaBuffer()
+    if (!this.announced) {
+      this.heldUpdates.push({ method, params })
+      return
+    }
+    this.enqueueDelivery(async () => this.conn.notify?.(method, params))
   }
 
   private emit(update: SessionUpdate, customMessage?: unknown): void {
@@ -1373,6 +1390,18 @@ export class PiAcpSession {
       }
 
       case 'extension_ui_request': {
+        if (ev.method === 'setWidget') {
+          const key = stringProp(ev, 'widgetKey')
+          const lines = ev.widgetLines
+          if (!key || (lines != null && (!Array.isArray(lines) || lines.some(line => typeof line !== 'string')))) break
+          this.emitNotification('_io.github.svkozak.pi-acp/widget', {
+            sessionId: this.sessionId,
+            key,
+            lines: lines ?? null,
+            placement: ev.widgetPlacement === 'belowEditor' ? 'belowEditor' : 'aboveEditor'
+          })
+          break
+        }
         void this.handleExtensionUiRequest(ev).catch(() => {
           const id = stringProp(ev, 'id')
           if (!id) {
