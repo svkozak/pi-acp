@@ -345,6 +345,26 @@ test('PiAcpSession: emits tool_call + tool_call_update + completes', async () =>
   assert.equal((conn.updates[2]!.update as any).rawOutput, undefined)
 })
 
+test('PiAcpSession: reports the bash exit code from structuredContent', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  newSession(conn, proc)
+
+  proc.emit({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'exit 7' } })
+  proc.emit({
+    type: 'tool_execution_end',
+    toolCallId: 't1',
+    isError: true,
+    result: { structuredContent: { exit_code: 7 }, content: [{ type: 'text', text: 'Command exited with code 7' }] }
+  })
+  await new Promise(r => setTimeout(r, 0))
+
+  const end = conn.updates.at(-1)?.update
+  assert.ok(end?.sessionUpdate === 'tool_call_update')
+  assert.equal(end.status, 'failed')
+  assert.deepEqual(end._meta?.terminal_exit, { terminal_id: 't1', exit_code: 7, signal: null })
+})
+
 function newSession(conn: FakeAgentSideConnection, proc: FakePiRpcProcess): PiAcpSession {
   return new PiAcpSession({
     sessionId: 's1',
