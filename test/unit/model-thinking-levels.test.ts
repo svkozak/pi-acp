@@ -54,12 +54,8 @@ function fixture() {
 }
 
 function assertUpdates(conn: FakeAgentSideConnection, level: string, levels: string[]) {
-  assert.equal(conn.updates.length, 2)
-  assert.deepEqual(conn.updates[0], {
-    sessionId: 's1',
-    update: { sessionUpdate: 'current_mode_update', currentModeId: level }
-  })
-  const update = conn.updates[1].update as {
+  assert.equal(conn.updates.length, 1)
+  const update = conn.updates[0].update as {
     configOptions: Array<{ id: string; currentValue: string; options: Array<{ value: string }> }>
   }
   const option = update.configOptions.find(option => option.id === 'thought_level')!
@@ -70,43 +66,31 @@ function assertUpdates(conn: FakeAgentSideConnection, level: string, levels: str
   )
 }
 
-for (const legacy of [false, true]) {
-  for (const requested of ['max', 'xhigh', 'ordinary', ' mean ', ' ']) {
-    test(`${legacy ? 'legacy' : 'config'} reasoning setter reports actual max for ${requested}`, async () => {
-      const { agent, conn, calls } = fixture()
-      if (legacy) await agent.setSessionMode({ sessionId: 's1', modeId: requested })
-      else {
-        const result = await agent.setSessionConfigOption({
-          sessionId: 's1',
-          configId: 'thought_level',
-          value: requested
-        })
-        assert.equal(result.configOptions.find(option => option.id === 'thought_level')?.currentValue, 'max')
-      }
-      assert.deepEqual(calls, [requested])
-      assertUpdates(conn, 'max', ['low', 'high', 'max'])
-    })
-  }
-  test(`${legacy ? 'legacy' : 'config'} reasoning setter reports an opaque applied level`, async () => {
-    const { agent, conn, proc, state, calls } = fixture()
-    proc.getAvailableThinkingLevels = async () => ['ordinary', 'mean']
-    proc.setThinkingLevel = async level => {
-      calls.push(level)
-      state.thinkingLevel = 'mean'
-    }
-    if (legacy) await agent.setSessionMode({ sessionId: 's1', modeId: 'ordinary' })
-    else {
-      const result = await agent.setSessionConfigOption({
-        sessionId: 's1',
-        configId: 'thought_level',
-        value: 'ordinary'
-      })
-      assert.equal(result.configOptions.find(option => option.id === 'thought_level')?.currentValue, 'mean')
-    }
-    assert.deepEqual(calls, ['ordinary'])
-    assertUpdates(conn, 'mean', ['ordinary', 'mean'])
+for (const requested of ['max', 'xhigh', 'ordinary', ' mean ', ' ']) {
+  test(`reasoning setter reports actual max for ${requested}`, async () => {
+    const { agent, conn, calls } = fixture()
+    const result = await agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: requested })
+    assert.equal(result.configOptions.find(option => option.id === 'thought_level')?.currentValue, 'max')
+    assert.deepEqual(calls, [requested])
+    assertUpdates(conn, 'max', ['low', 'high', 'max'])
   })
-  test(`${legacy ? 'legacy' : 'config'} model setter refreshes model-specific levels and current mode`, async () => {
+}
+
+test('reasoning setter reports an opaque applied level', async () => {
+  const { agent, conn, proc, state, calls } = fixture()
+  proc.getAvailableThinkingLevels = async () => ['ordinary', 'mean']
+  proc.setThinkingLevel = async level => {
+    calls.push(level)
+    state.thinkingLevel = 'mean'
+  }
+  const result = await agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'ordinary' })
+  assert.equal(result.configOptions.find(option => option.id === 'thought_level')?.currentValue, 'mean')
+  assert.deepEqual(calls, ['ordinary'])
+  assertUpdates(conn, 'mean', ['ordinary', 'mean'])
+})
+
+for (const legacy of [false, true]) {
+  test(`${legacy ? 'legacy' : 'config'} model setter refreshes model-specific levels`, async () => {
     const { agent, conn } = fixture()
     for (const model of ['plain', 'reasoning']) {
       conn.updates.length = 0
@@ -115,32 +99,29 @@ for (const legacy of [false, true]) {
       assertUpdates(conn, model === 'plain' ? 'off' : 'max', model === 'plain' ? ['off'] : ['low', 'high', 'max'])
     }
   })
-  for (const failure of ['state', 'discovery', 'empty', 'non-string', 'inconsistent']) {
-    test(`${legacy ? 'legacy' : 'config'} reasoning setter emits no success on ${failure} read failure`, async () => {
-      const { agent, conn, proc, state } = fixture()
-      if (failure === 'state')
-        proc.getState = async () => {
-          throw new Error('state failed')
-        }
-      if (failure === 'discovery')
-        proc.getAvailableThinkingLevels = async () => {
-          throw new Error('discovery failed')
-        }
-      if (failure === 'empty' || failure === 'non-string' || failure === 'inconsistent')
-        proc.setThinkingLevel = async () => {
-          Reflect.set(state, 'thinkingLevel', failure === 'empty' ? '' : failure === 'non-string' ? 1 : 'medium')
-        }
-      await assert.rejects(
-        legacy
-          ? agent.setSessionMode({ sessionId: 's1', modeId: 'max' })
-          : agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'max' })
-      )
-      assert.deepEqual(conn.updates, [])
-    })
-  }
 }
 
-test('invalid configuration and legacy mode requests do not mutate Pi', async () => {
+for (const failure of ['state', 'discovery', 'empty', 'non-string', 'inconsistent']) {
+  test(`reasoning setter emits no success on ${failure} read failure`, async () => {
+    const { agent, conn, proc, state } = fixture()
+    if (failure === 'state')
+      proc.getState = async () => {
+        throw new Error('state failed')
+      }
+    if (failure === 'discovery')
+      proc.getAvailableThinkingLevels = async () => {
+        throw new Error('discovery failed')
+      }
+    if (failure === 'empty' || failure === 'non-string' || failure === 'inconsistent')
+      proc.setThinkingLevel = async () => {
+        Reflect.set(state, 'thinkingLevel', failure === 'empty' ? '' : failure === 'non-string' ? 1 : 'medium')
+      }
+    await assert.rejects(agent.setSessionConfigOption({ sessionId: 's1', configId: 'thought_level', value: 'max' }))
+    assert.deepEqual(conn.updates, [])
+  })
+}
+
+test('invalid configuration requests do not mutate Pi', async () => {
   const { agent, calls, conn } = fixture()
   for (const request of [
     { configId: 'thought_level', value: '' },
@@ -151,12 +132,6 @@ test('invalid configuration and legacy mode requests do not mutate Pi', async ()
       agent.setSessionConfigOption({ sessionId: 's1', ...request } as Parameters<
         PiAcpAgent['setSessionConfigOption']
       >[0]),
-      { code: -32602 }
-    )
-  }
-  for (const modeId of ['', 1, null]) {
-    await assert.rejects(
-      agent.setSessionMode({ sessionId: 's1', modeId } as Parameters<PiAcpAgent['setSessionMode']>[0]),
       { code: -32602 }
     )
   }
@@ -180,11 +155,7 @@ for (const load of [false, true]) {
       const result = load
         ? await agent.loadSession({ sessionId: 's1', cwd: process.cwd(), mcpServers: [] })
         : await agent.newSession({ cwd: process.cwd(), mcpServers: [] })
-      assert.equal(result.modes?.currentModeId, state.thinkingLevel)
-      assert.deepEqual(
-        result.modes?.availableModes.map(mode => mode.id),
-        levels
-      )
+      assert.equal('modes' in result, false)
       const option = result.configOptions?.find(option => option.id === 'thought_level')
       assert.equal(option?.currentValue, state.thinkingLevel)
       assert.deepEqual(
@@ -259,7 +230,7 @@ for (const failure of ['discovery', 'missing-current', 'inconsistent-current', '
     assert.equal(store.get('s1')?.sessionFile, sessionFile)
     shouldFail = false
     const result = await agent.loadSession({ sessionId: 's1', cwd: root, mcpServers: [] })
-    assert.equal(result.modes?.currentModeId, 'max')
+    assert.equal(result.configOptions?.find(option => option.id === 'thought_level')?.currentValue, 'max')
     assert.equal(spawns, 2)
     assert.equal(restoredDisposed, 1)
     assert.equal(historyReads, 1)

@@ -114,7 +114,7 @@ test('session/fork lets pi copy the session and keeps that process for the first
   assert.deepEqual(spawns, [
     { cwd: project, fork: { sessionPath: source, sessionId: res.sessionId }, piCommand: process.env.PI_ACP_PI_COMMAND }
   ])
-  assert.ok(res.modes)
+  assert.ok(res.configOptions?.some(option => option.id === 'thought_level'))
   assert.ok(readFileSync(source).equals(before))
 
   await agent.loadSession({ sessionId: res.sessionId, cwd: project, mcpServers: [] })

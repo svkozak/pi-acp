@@ -194,7 +194,6 @@ test('PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery 
       }
     ])
     assert.deepEqual(conn.updates, [
-      { sessionId: 'fallback-session', update: { sessionUpdate: 'current_mode_update', currentModeId: 'medium' } },
       {
         sessionId: 'fallback-session',
         update: {

@@ -183,7 +183,7 @@ message is forwarded to pi's `steer` RPC command and delivered after the current
 Other built-in commands:
 
 - `/model` - not implemented (use the model selector UI in Zed)
-- `/thinking` - maps to 'mode' selector in Zed
+- `/thinking` - not implemented (use the thinking selector UI in Zed)
 - `/clear` - not implemented (use ACP client 'new' command)
 
 ### Extensions
