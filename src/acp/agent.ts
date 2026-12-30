@@ -222,13 +222,13 @@ export class PiAcpAgent {
     this.store.delete(sessionId)
   }
 
-  private findStoredSession(sessionId: string): { cwd: string; sessionFile: string } | null {
+  private findStoredSession(sessionId: string, cwd?: string): { cwd: string; sessionFile: string } | null {
     const stored = this.store.get(sessionId)
     if (stored?.cwd && stored?.sessionFile) {
       return { cwd: stored.cwd, sessionFile: stored.sessionFile }
     }
 
-    const piSession = findPiSession(sessionId)
+    const piSession = findPiSession(sessionId, cwd)
     if (!piSession) return null
 
     this.store.upsert({
@@ -1108,7 +1108,7 @@ export class PiAcpAgent {
 
     this.lastSessionCwd = params.cwd
 
-    const stored = this.findStoredSession(params.sessionId)
+    const stored = this.findStoredSession(params.sessionId, params.cwd)
     if (!stored) {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
@@ -1300,7 +1300,7 @@ export class PiAcpAgent {
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
-    const source = this.findStoredSession(params.sessionId)
+    const source = this.findStoredSession(params.sessionId, params.cwd)
     if (!source) throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     const sourceDir = realpathOrNull(source.cwd)
     if (!sourceDir || sourceDir !== realpathOrNull(params.cwd)) {
@@ -1367,7 +1367,7 @@ export class PiAcpAgent {
     } catch (e: unknown) {
       proc?.dispose()
       // pi may have written the fork before the step that failed reported its file.
-      const written = forkFile ?? findPiSession(forkId)?.sessionFile
+      const written = forkFile ?? findPiSession(forkId, params.cwd)?.sessionFile
       if (written && written !== source.sessionFile) {
         try {
           unlinkSync(written)

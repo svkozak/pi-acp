@@ -319,7 +319,7 @@ test('project pagination includes long headers in a shared custom store', async 
   process.env.PI_CODING_AGENT_DIR = root
   try {
     mkdirSync(dir)
-    writeFileSync(join(root, 'settings.json'), JSON.stringify({ sessionDir: 'shared' }))
+    writeFileSync(join(root, 'settings.json'), JSON.stringify({ sessionDir: dir }))
     for (let i = 0; i < 50; i++) writeSession(dir, String(i), i)
     writeSession(dir, 'other', 59, '/other')
     const header = { type: 'session', version: 3, id: 'long', extra: '文'.repeat(2000), cwd: '/tmp/project' }
