@@ -262,7 +262,6 @@ export class PiRpcProcess {
   }
 
   static async spawn(params: SpawnParams): Promise<PiRpcProcess> {
-    // On Windows, npm commonly creates pi.cmd / pi.bat launcher scripts.
     const requested = getPiCommand(params.piCommand)
     const cmd = resolvePiCommand(requested)
     if (!cmd) throw new PiRpcSpawnError(piNotFoundMessage(requested), { code: 'ENOENT' })
