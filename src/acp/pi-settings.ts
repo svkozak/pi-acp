@@ -71,6 +71,65 @@ export function getEnableSkillCommands(cwd: string): boolean {
 }
 
 /**
+ * Mirror pi's enabledModels setting (global + project merge). Patterns use the same
+ * format as `--models`: `provider/id`, globs (`anthropic/*`, `*sonnet*`), matched
+ * case-insensitively against both `provider/id` and the bare model id.
+ *
+ * Returns null when no scope is configured (all models enabled).
+ */
+export function getEnabledModels(cwd: string): string[] | null {
+  const merged = getMergedSettings(cwd)
+  const direct = merged.enabledModels
+  if (!Array.isArray(direct)) return null
+  const patterns = direct.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+  return patterns.length ? patterns : null
+}
+
+/**
+ * Match a model against pi's enabledModels patterns. A pattern matches when it
+ * equals `provider/id` or the bare id (case-insensitive), or — when it contains
+ * glob characters (`*`, `?`) — when the glob matches either form. An optional
+ * `:thinking` suffix is stripped before matching, as pi does.
+ *
+ * This intentionally implements the exact/glob subset of pi's resolver; fuzzy
+ * one-shot resolution is a CLI convenience, not a list filter.
+ */
+export function matchesEnabledModels(patterns: string[], provider: string, id: string): boolean {
+  const full = `${provider}/${id}`.toLowerCase()
+  const bare = id.toLowerCase()
+  for (const raw of patterns) {
+    // Strip optional thinking suffix (provider/*:high, model:off, ...). Only
+    // treat ':' as a suffix marker when what follows is a plausible level.
+    const pattern = raw.replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, '').toLowerCase()
+    if (!pattern) continue
+    if (pattern.includes('*') || pattern.includes('?')) {
+      if (globMatch(pattern, full) || globMatch(pattern, bare)) return true
+    } else if (pattern === full || pattern === bare) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Translate a simple `*`/`?` glob into a RegExp (case-insensitive match). */
+function globMatch(glob: string, value: string): boolean {
+  const re = new RegExp(
+    '^' +
+      glob
+        .split('')
+        .map(ch => {
+          if (ch === '*') return '.*'
+          if (ch === '?') return '.'
+          return ch.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        })
+        .join('') +
+      '$',
+    'i'
+  )
+  return re.test(value)
+}
+
+/**
  * Mirror pi's quietStartup setting: if true, pi suppresses the verbose startup prelude.
  * We use it to decide whether to synthesize + emit our own "startup info" message.
  */

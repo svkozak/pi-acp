@@ -41,6 +41,7 @@ import {
   piMessageId
 } from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
+import { getEnabledModels, matchesEnabledModels } from './pi-settings.js'
 import {
   bashCommand,
   bashExitCode,
@@ -454,7 +455,7 @@ export class PiAcpAgent {
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
       if (stateErr) throw stateErr
-      configuration = await getSessionConfiguration(session.proc, { state, availableModels })
+      configuration = await getSessionConfiguration(session.proc, { state, availableModels }, session.cwd)
     } catch (err) {
       this.cleanupFailedNewSession(session.sessionId, state)
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
@@ -1125,7 +1126,7 @@ export class PiAcpAgent {
     const proc = session.proc
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
     try {
-      configuration = await getSessionConfiguration(proc)
+      configuration = await getSessionConfiguration(proc, undefined, session.cwd)
     } catch (err) {
       if (!reattach) this.closeIfCurrent(session)
       throw err
@@ -1336,7 +1337,7 @@ export class PiAcpAgent {
           'Configure an API key or log in with an OAuth provider.'
         )
       }
-      const configuration = await getSessionConfiguration(proc, { state, availableModels })
+      const configuration = await getSessionConfiguration(proc, { state, availableModels }, params.cwd)
       if (!readFileSync(source.sessionFile).equals(before)) {
         throw new Error('The session changed while it was being forked; try again once it is idle')
       }
@@ -1423,7 +1424,7 @@ export class PiAcpAgent {
   async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
     const session = await this.restoreSession(params.sessionId)
     await setSessionModel(session.proc, params.modelId)
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc, session.cwd)
     await session.publishContextUsage()
   }
 
@@ -1437,7 +1438,7 @@ export class PiAcpAgent {
 
     await session.proc.setThinkingLevel(mode)
 
-    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc, session.cwd)
 
     return {}
   }
@@ -1464,7 +1465,7 @@ export class PiAcpAgent {
       throw RequestError.invalidParams(`Unknown config option: ${configId}`)
     }
 
-    const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc)
+    const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc, session.cwd)
     // A different model can mean a different context window; refresh it immediately.
     if (modelChanged) await session.publishContextUsage()
     return { configOptions }
@@ -1510,7 +1511,8 @@ function realpathOrNull(path: string): string | null {
 
 async function getSessionConfiguration(
   proc: PiRpcProcess,
-  pre?: { state?: any | null; availableModels?: any | null }
+  pre?: { state?: any | null; availableModels?: any | null },
+  cwd?: string
 ): Promise<{
   configOptions: SessionConfigOption[]
   models: {
@@ -1527,7 +1529,10 @@ async function getSessionConfiguration(
   }
 }> {
   const state = pre?.state ?? (await proc.getState())
-  const [models, modes] = await Promise.all([getModelState(proc, { ...pre, state }), getThinkingState(proc, { state })])
+  const [models, modes] = await Promise.all([
+    getModelState(proc, { ...pre, state }, cwd),
+    getThinkingState(proc, { state })
+  ])
 
   return {
     configOptions: buildConfigOptions({ models, modes }),
@@ -1595,7 +1600,8 @@ function advertisedModel(provider: string, id: string, name: string, short: bool
 
 async function getModelState(
   proc: PiRpcProcess,
-  pre?: { state?: any | null; availableModels?: any | null }
+  pre?: { state?: any | null; availableModels?: any | null },
+  cwd?: string
 ): Promise<{
   availableModels: AdvertisedModel[]
   currentModelId: string
@@ -1619,10 +1625,17 @@ async function getModelState(
       }
     })())
 
+  // Respect pi's enabledModels scope (global + project settings.json) so the
+  // client model picker only lists models the user marked as interesting.
+  // Without a scope every catalog model is advertised, as before.
+  const enabledPatterns = cwd ? getEnabledModels(cwd) : null
+
   for (const m of Array.isArray(data?.models) ? data.models : []) {
     const provider = String(m?.provider ?? '').trim()
     const id = String(m?.id ?? '').trim()
-    if (provider && id) addModel(provider, id, m?.name)
+    if (provider && id && (!enabledPatterns || matchesEnabledModels(enabledPatterns, provider, id))) {
+      addModel(provider, id, m?.name)
+    }
   }
 
   // Ask pi what model is currently active.
@@ -1669,9 +1682,10 @@ async function getModelState(
 async function emitConfigOptionsUpdate(
   conn: AcpClient,
   sessionId: string,
-  proc: PiRpcProcess
+  proc: PiRpcProcess,
+  cwd?: string
 ): Promise<SessionConfigOption[]> {
-  const { configOptions, modes } = await getSessionConfiguration(proc)
+  const { configOptions, modes } = await getSessionConfiguration(proc, undefined, cwd)
 
   await conn.sessionUpdate({
     sessionId,
