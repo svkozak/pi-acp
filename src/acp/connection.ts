@@ -52,6 +52,7 @@ export function connectPiAcpAgent(
     .onRequest(methods.agent.session.list, ({ params }) => agent.listSessions(params))
     .onRequest(methods.agent.session.close, ({ params }) => agent.closeSession(params))
     .onRequest(methods.agent.session.delete, ({ params }) => agent.deleteSession(params))
+    .onRequest(methods.agent.session.setTitle, ({ params }) => agent.setSessionTitle(params))
     .onRequest(methods.agent.session.setMode, ({ params }) => agent.setSessionMode(params))
     .onRequest(methods.agent.session.setConfigOption, ({ params }) => agent.setSessionConfigOption(params))
     .onRequest(methods.agent.session.prompt, ({ params }) => agent.prompt(params))

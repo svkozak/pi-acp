@@ -22,6 +22,8 @@ import {
   type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
   type SetSessionModeResponse,
+  type SetSessionTitleRequest,
+  type SetSessionTitleResponse,
   type DeleteSessionRequest,
   type DeleteSessionResponse,
   type ForkSessionRequest,
@@ -182,6 +184,7 @@ export class PiAcpAgent {
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
+  private readonly savedTitleUpdates = new Map<string, Promise<void>>()
   private readonly freshForks = new Set<string>()
   // Lists being paged, so sessions that change meanwhile are neither skipped nor repeated.
   private readonly savedLists = new Map<string, SessionInfo[]>()
@@ -255,6 +258,11 @@ export class PiAcpAgent {
     else session.dispose()
   }
 
+  // Recheck after each wait since another request may have opened the file in the meantime.
+  private pendingSessionChange(sessionId: string) {
+    return this.savedTitleUpdates.get(sessionId) ?? this.restoringSessions.get(sessionId)
+  }
+
   private async restoreSession(
     sessionId: string,
     opts?: {
@@ -264,6 +272,8 @@ export class PiAcpAgent {
       announce?: boolean
     }
   ): Promise<PiAcpSession> {
+    let pending
+    while ((pending = this.savedTitleUpdates.get(sessionId))) await pending.catch(() => {})
     const existing = this.sessions.maybeGet(sessionId)
     if (existing && !(existing.isClosed && this.canRestart(sessionId))) return existing
     if (existing) {
@@ -356,6 +366,7 @@ export class PiAcpAgent {
           list: {},
           close: {},
           delete: {},
+          title: {},
           fork: {},
           // Reopens a session like `session/load`, but without replaying its history.
           resume: {}
@@ -1094,7 +1105,8 @@ export class PiAcpAgent {
 
     // A restore already under way (e.g. after pi crashed) was started with another request's
     // options; let it finish so this request's apply.
-    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+    let pending
+    while ((pending = this.pendingSessionChange(params.sessionId))) await pending.catch(() => {})
 
     // Resuming a session whose pi is still running reattaches to it, keeping any turn in progress,
     // and so does the first load of a just-forked session, whose pi already runs on the new file.
@@ -1108,8 +1120,7 @@ export class PiAcpAgent {
 
     this.lastSessionCwd = params.cwd
 
-    const stored = this.findStoredSession(params.sessionId)
-    if (!stored) {
+    if (!this.findStoredSession(params.sessionId)) {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
 
@@ -1135,12 +1146,6 @@ export class PiAcpAgent {
     // Replay full conversation history (session/load only). A session left unannounced would never
     // show output, so a failure here closes it.
     try {
-      this.store.upsert({
-        sessionId: params.sessionId,
-        cwd: params.cwd,
-        sessionFile: stored.sessionFile
-      })
-
       // `session/load` replays the full conversation history; `session/resume` must not.
       const data = opts.replayHistory ? ((await proc.getMessages()) as any) : null
       const messages = Array.isArray(data?.messages) ? data.messages : []
@@ -1386,7 +1391,8 @@ export class PiAcpAgent {
   }
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
-    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+    let pending
+    while ((pending = this.pendingSessionChange(params.sessionId))) await pending.catch(() => {})
     this.freshForks.delete(params.sessionId)
     for (const [list, sessions] of this.savedLists) {
       this.savedLists.set(
@@ -1418,6 +1424,50 @@ export class PiAcpAgent {
     this.store.delete(params.sessionId)
 
     return {}
+  }
+
+  async setSessionTitle({ sessionId, title }: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
+    // Match pi's session_info normalization so the response and session/list agree.
+    title = title.replace(/[\r\n]+/g, ' ').trim()
+    if (!title) throw RequestError.invalidParams(undefined, 'Session title cannot be empty')
+
+    let pending
+    while ((pending = this.pendingSessionChange(sessionId))) await pending.catch(() => {})
+    const session = this.sessions.maybeGet(sessionId)
+    if (session && !session.isClosed) {
+      await session.setSessionName(title)
+    } else {
+      const update = this.renameSavedSession(sessionId, title)
+      this.savedTitleUpdates.set(sessionId, update)
+      try {
+        await update
+      } finally {
+        this.savedTitleUpdates.delete(sessionId)
+      }
+    }
+    return { title }
+  }
+
+  private async renameSavedSession(sessionId: string, title: string): Promise<void> {
+    const stored = findPiSession(sessionId) ?? this.store.get(sessionId)
+    if (!stored || !existsSync(stored.sessionFile)) {
+      throw new RequestError(-32002, 'Session not found', { sessionId })
+    }
+
+    // Let pi append to its session tree without attaching the session or replaying history.
+    const proc = await PiRpcProcess.spawn({
+      cwd: stored.cwd,
+      sessionPath: stored.sessionFile,
+      piCommand: process.env.PI_ACP_PI_COMMAND,
+      metadataOnly: true
+    })
+    try {
+      const state = (await proc.getState()) as { sessionId?: string } | null
+      if (state?.sessionId !== sessionId) throw new RequestError(-32002, 'Session not found', { sessionId })
+      await proc.setSessionName(title)
+    } finally {
+      proc.dispose()
+    }
   }
 
   async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {

@@ -146,13 +146,16 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
       send({ id: requestId, method, params })
     })
   }
-  await request('initialize', {
+  const { agentCapabilities } = await request('initialize', {
     protocolVersion: 1,
     clientCapabilities: {},
     clientInfo: { name: 'pi-regression', version: '1' }
   })
   const { sessionId } = await request('session/new', { cwd: workspace, mcpServers: [] })
   return {
+    agentCapabilities,
+    sessionId,
+    request,
     updates,
     permissions,
     setPermission(value) {
@@ -250,6 +253,26 @@ test('real Pi 1.8.0 prompt completion over ACP', { timeout: 600_000 }, async t =
       assert.ok(acp.updates.some(update => update.content?.text?.includes('hello from local provider')))
     })
   }
+  await t.test('session/set_title renames a new session and its saved history after close', async t => {
+    releaseModel.resolve()
+    const { agentCapabilities, sessionId, request, prompt, updates } = await client(t, root, pi, entry, url)
+    assert.deepEqual(agentCapabilities.sessionCapabilities.title, {})
+    const listedTitle = async () => {
+      const { sessions } = await request('session/list', {})
+      return sessions.find(session => session.sessionId === sessionId)?.title
+    }
+
+    assert.deepEqual(await request('session/set_title', { sessionId, title: '  via:\r\nwork  ' }), {
+      title: 'via: work'
+    })
+    assert.equal((await prompt('Reply with hello.')).stopReason, 'end_turn')
+    assert.ok(updates.some(update => update.sessionUpdate === 'session_info_update' && update.title === 'via: work'))
+    assert.equal(await listedTitle(), 'via: work')
+
+    await request('session/close', { sessionId })
+    assert.deepEqual(await request('session/set_title', { sessionId, title: 'Done' }), { title: 'Done' })
+    assert.equal(await listedTitle(), 'Done')
+  })
   await t.test('trusted project loads its project extension', async t => {
     const acp = await client(t, root, pi, entry, url, true)
     assert.equal((await acp.prompt('project-probe')).stopReason, 'end_turn')

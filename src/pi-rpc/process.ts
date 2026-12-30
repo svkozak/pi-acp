@@ -131,6 +131,8 @@ type SpawnParams = {
   startupTimeoutMs?: number
   /** If set, pi will persist the session to this exact file (via `--session <path>`). */
   sessionPath?: string
+  /** Skip startup hooks and discovery when editing a saved session without opening a chat. */
+  metadataOnly?: boolean
   /** If set, pi copies this session file into a new session with the given id (`--fork --session-id`). */
   fork?: { sessionPath: string; sessionId: string }
 }
@@ -271,6 +273,9 @@ export class PiRpcProcess {
     // Keep extensions + prompt templates enabled because ACP users may rely on them
     // (e.g. MCP extensions, prompt templates for workflows).
     const args = ['--mode', 'rpc', '--no-themes']
+    if (params.metadataOnly) {
+      args.push('--offline', '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-context-files')
+    }
     if (params.sessionPath) args.push('--session', params.sessionPath)
     if (params.fork) args.push('--fork', params.fork.sessionPath, '--session-id', params.fork.sessionId)
 
