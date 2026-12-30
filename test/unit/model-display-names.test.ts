@@ -83,6 +83,26 @@ test('single provider shortens only unique names that differ from the full ID', 
   assert.notEqual(options[0].description, options[1].description)
 })
 
+test('the same model from different providers keeps the provider in its name', async () => {
+  const name = 'Claude Sonnet 5.5'
+  const anthropic = { provider: 'anthropic', id: 'claude-sonnet-5-5', name }
+  const openrouter = { provider: 'openrouter', id: 'anthropic/claude-sonnet-5.5', name }
+  const expected = ['anthropic/Claude Sonnet 5.5', 'openrouter/Claude Sonnet 5.5']
+
+  const listed = await advertisedModels([anthropic, openrouter], anthropic)
+  assert.deepEqual(
+    listed.options.map(o => o.name),
+    expected
+  )
+
+  // The current model counts even when pi doesn't list it.
+  const unlisted = await advertisedModels([anthropic], openrouter)
+  assert.deepEqual(
+    unlisted.options.map(o => o.name),
+    expected
+  )
+})
+
 // Some ACP clients (JetBrains IDEs) reject the whole model selector when any item's
 // display name is blank or identical to its value, or when the current model is not listed.
 test('model display names never equal their ids', async () => {
