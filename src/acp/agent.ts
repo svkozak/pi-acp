@@ -57,13 +57,36 @@ import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-setti
 import { parsePiCommands, toAvailableCommands, type PiCommand } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { toPromptError } from './prompt-error.js'
-import { isAbsolute } from 'node:path'
-import { existsSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
+import { isAbsolute, relative, sep } from 'node:path'
+import { existsSync, lstatSync, readFileSync, realpathSync, readdirSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 import { join, dirname } from 'node:path'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import crossSpawn from 'cross-spawn'
 import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
+
+export function resolveSafeExportPath(cwd: string, sessionId: string): string {
+  const realCwd = realpathSync(cwd)
+  const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
+  const outputPath = join(realCwd, `pi-session-${safeSessionId}.html`)
+
+  const rel = relative(realCwd, outputPath)
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('Export output path resolves outside the session workspace.')
+  }
+
+  const existing = lstatSync(outputPath, { throwIfNoEntry: false })
+  if (existing) {
+    if (existing.isSymbolicLink()) {
+      throw new Error('Refusing to overwrite symbolic link at export output path.')
+    }
+    if (!existing.isFile()) {
+      throw new Error('Refusing to overwrite non-regular file at export output path.')
+    }
+  }
+
+  return outputPath
+}
 
 type AdvertisedModel = {
   modelId: string
@@ -935,10 +958,9 @@ export class PiAcpAgent {
         }
 
         const safeSessionId = session.sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')
-        const outputPath = join(session.cwd, `pi-session-${safeSessionId}.html`)
-
         let resultPath = ''
         try {
+          const outputPath = resolveSafeExportPath(session.cwd, session.sessionId)
           const result = await session.proc.exportHtml(outputPath)
           resultPath = result.path
         } catch (e: any) {
