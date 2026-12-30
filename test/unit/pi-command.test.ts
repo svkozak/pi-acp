@@ -3,21 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { defaultPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../../src/pi-rpc/command.js'
-
-test('defaultPiCommand: uses pi.cmd on Windows and pi elsewhere', () => {
-  const originalPlatform = process.platform
-
-  try {
-    Object.defineProperty(process, 'platform', { value: 'win32' })
-    assert.equal(defaultPiCommand(), 'pi.cmd')
-
-    Object.defineProperty(process, 'platform', { value: 'darwin' })
-    assert.equal(defaultPiCommand(), 'pi')
-  } finally {
-    Object.defineProperty(process, 'platform', { value: originalPlatform })
-  }
-})
+import { getPiCommand, resolvePiCommand, shouldUseShellForPiCommand } from '../../src/pi-rpc/command.js'
 
 test('shouldUseShellForPiCommand: enables shell for Windows cmd launchers only', () => {
   const originalPlatform = process.platform
@@ -74,6 +60,21 @@ test('resolvePiCommand: finds bare Windows commands on PATH, never in the projec
   assert.equal(resolvePiCommand('pi', env), join(bin, 'pi.cmd'))
   assert.equal(resolvePiCommand('pi.cmd', { PATH: '.' }), null)
   assert.equal(resolvePiCommand('pi.cmd', {}), null)
+})
+
+test('the default command finds whichever launcher Windows installers create', t => {
+  const { root, bin } = launcherDirs(t)
+  const winget = join(root, 'winget')
+  mkdirSync(winget)
+  writeFileSync(join(winget, 'pi.exe'), '')
+  // npm also installs an extensionless shell script, which Windows can't run.
+  writeFileSync(join(bin, 'pi'), '')
+  asPlatform(t, 'win32')
+
+  const find = (...dirs: string[]) => resolvePiCommand(getPiCommand(), { PATH: dirs.join(';'), PATHEXT: '.exe;.cmd' })
+  assert.equal(find(winget), join(winget, 'pi.exe'))
+  assert.equal(find(bin), join(bin, 'pi.cmd'))
+  assert.equal(find(bin, winget), join(bin, 'pi.cmd'))
 })
 
 test('resolvePiCommand: leaves commands with a path, and other platforms, unchanged', t => {

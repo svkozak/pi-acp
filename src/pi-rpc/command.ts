@@ -2,12 +2,8 @@ import { statSync } from 'node:fs'
 import { platform } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
-export function defaultPiCommand(): string {
-  return platform() === 'win32' ? 'pi.cmd' : 'pi'
-}
-
 export function getPiCommand(override?: string): string {
-  return override ?? defaultPiCommand()
+  return override ?? 'pi'
 }
 
 export function shouldUseShellForPiCommand(cmd: string): boolean {
