@@ -45,7 +45,7 @@ function setup(t: TestContext) {
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir
     rmSync(root, { recursive: true, force: true })
   })
-  return { root, conn, agent, proc, spawn }
+  return { root, conn, agent, proc, spawn, store }
 }
 
 const historyUpdates = (conn: FakeAgentSideConnection) =>
@@ -68,6 +68,44 @@ test('session/resume restores a stopped session without replaying its history', 
   assert.equal(spawn.mock.callCount(), 1)
   assert.ok(res.configOptions?.length)
   assert.deepEqual(historyUpdates(conn), [])
+})
+
+test('session/set_title uses the listed file over a stale mapping and cleans up on failure', async t => {
+  const { root, agent, proc, store, conn } = setup(t)
+  const sessionId = 'resumed'
+  store.upsert({ sessionId, cwd: root, sessionFile: join(root, 'old.jsonl') })
+  const dispose = t.mock.fn()
+  Object.assign(proc, {
+    getState: async () => ({ sessionId }),
+    setSessionName: async () => {
+      throw new Error('Write failed')
+    },
+    dispose
+  })
+
+  await assert.rejects(agent.setSessionTitle({ sessionId, title: 'Work' }), /Write failed/)
+  assert.equal(dispose.mock.callCount(), 1)
+  assert.deepEqual(conn.updates, [])
+})
+
+test('a saved title update followed by resume and delete does not restore the deleted session', async t => {
+  const { root, agent, spawn, store } = setup(t)
+  const sessionId = 'resumed'
+  const dispose = t.mock.fn()
+  const writer = {
+    getState: async () => ({ sessionId }),
+    setSessionName: async () => {},
+    dispose
+  }
+  spawn.mock.mockImplementationOnce(async () => writer as unknown as PiRpcProcess)
+
+  const rename = agent.setSessionTitle({ sessionId, title: 'Work' })
+  const resume = agent.resumeSession({ sessionId, cwd: root, mcpServers: [] })
+  const remove = agent.deleteSession({ sessionId })
+  await Promise.all([rename, resume, remove])
+  assert.equal(dispose.mock.callCount(), 1)
+  assert.equal(store.get(sessionId), null)
+  assert.deepEqual((await agent.listSessions({})).sessions, [])
 })
 
 test('session/load still replays the history', async t => {

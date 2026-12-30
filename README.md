@@ -28,6 +28,7 @@ Expect some minor breaking changes.
   - A final failure clears queued prompts and allows a new prompt in the same session when pi is still running
   - Zed displays these failures in its styled error callout, separate from assistant output
 - Session persistence
+  - Clients can rename active and saved sessions with `session/set_title` without sending a prompt
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` and `session/resume` can reattach to a previous pi session file
 - Slash commands

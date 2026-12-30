@@ -46,6 +46,7 @@ const routes = [
   [session.list, 'listSessions', { cwd }, { sessions: [] }],
   [session.close, 'closeSession', { sessionId }, {}],
   [session.delete, 'deleteSession', { sessionId }, {}],
+  [session.setTitle, 'setSessionTitle', { sessionId, title: 'Work' }, { title: 'Work' }],
   [session.setMode, 'setSessionMode', { sessionId, modeId: 'high' }, {}],
   [
     session.setConfigOption,
@@ -66,6 +67,18 @@ for (const [method, handler, params, result] of routes) {
     for (const [key, value] of Object.entries(params)) assert.deepEqual(received[key], value)
   })
 }
+
+test('session/set_title rejects blank titles and identifies unknown sessions', async t => {
+  const { peer } = await setup(t)
+  await assert.rejects(peer.request(session.setTitle, { sessionId, title: ' \r\n ' }), {
+    code: -32602,
+    message: /title/i
+  })
+  await assert.rejects(peer.request(session.setTitle, { sessionId, title: 'Work' }), {
+    code: -32002,
+    data: { sessionId }
+  })
+})
 
 test('ACP answers authenticate with an empty object', { timeout: 3000 }, async t => {
   const { peer } = await setup(t)
