@@ -35,7 +35,12 @@ import { SessionStore } from './session-store.js'
 import type { FormElicitationSupport } from './extension-ui-form.js'
 import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
-import { displayedCustomMessageText, piAssistantReplayChunks, normalizePiMessageText } from './translate/pi-messages.js'
+import {
+  displayedCustomMessageText,
+  piAssistantReplayChunks,
+  normalizePiMessageText,
+  piMessageId
+} from './translate/pi-messages.js'
 import { toolResultToText } from './translate/pi-tools.js'
 import {
   bashCommand,
@@ -1115,6 +1120,14 @@ export class PiAcpAgent implements ACPAgent {
       // A toolResult message carries only the output; the call's arguments live on the assistant
       // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
       const toolInputs = new Map<string, unknown>()
+      const replayedIds = new Map<string, number>()
+      const replayMessageId = (message: unknown): string => {
+        const id = piMessageId(session.sessionId, message)
+        // Messages queued within the same millisecond share a timestamp.
+        const count = (replayedIds.get(id) ?? 0) + 1
+        replayedIds.set(id, count)
+        return count === 1 ? id : `${id}-${count}`
+      }
 
       for (const m of messages) {
         const role = String(m?.role ?? '')
@@ -1126,7 +1139,7 @@ export class PiAcpAgent implements ACPAgent {
               sessionId: session.sessionId,
               update: {
                 sessionUpdate: 'user_message_chunk',
-                messageId: crypto.randomUUID(),
+                messageId: replayMessageId(m),
                 content: { type: 'text', text }
               }
             })
@@ -1149,11 +1162,11 @@ export class PiAcpAgent implements ACPAgent {
           }
           const replayChunks = piAssistantReplayChunks(m?.content)
           if (replayChunks.length > 0) {
-            const replayMessageId = crypto.randomUUID()
+            const messageId = replayMessageId(m)
             for (const { sessionUpdate, text } of replayChunks) {
               await this.conn.sessionUpdate({
                 sessionId: session.sessionId,
-                update: { sessionUpdate, messageId: replayMessageId, content: { type: 'text', text } }
+                update: { sessionUpdate, messageId, content: { type: 'text', text } }
               })
             }
           }

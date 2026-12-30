@@ -33,7 +33,7 @@ import {
   isBashTool
 } from './translate/bash.js'
 import { toolResultToText } from './translate/pi-tools.js'
-import { displayedCustomMessageText, isSavedCustomMessage } from './translate/pi-messages.js'
+import { displayedCustomMessageText, isSavedCustomMessage, piMessageId } from './translate/pi-messages.js'
 
 type SessionCreateParams = {
   cwd: string
@@ -1011,7 +1011,9 @@ export class PiAcpSession {
       case 'message_start': {
         this.messageHasThinking = false
         this.answerShown = false
-        if ((ev as any).message?.role === 'assistant') this.assistantMessageId = undefined
+        if ((ev as any).message?.role === 'assistant') {
+          this.assistantMessageId = piMessageId(this.sessionId, ev.message)
+        }
         break
       }
 
