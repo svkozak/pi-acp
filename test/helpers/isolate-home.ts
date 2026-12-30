@@ -7,4 +7,6 @@ import { join } from 'node:path'
 const home = mkdtempSync(join(tmpdir(), 'pi-acp-test-home-'))
 process.env.HOME = home
 process.env.USERPROFILE = home
+// Tests that need a pi set their own, so an installed one never runs.
+process.env.PI_ACP_PI_COMMAND = join(home, 'no-pi')
 process.on('exit', () => rmSync(home, { recursive: true, force: true }))
