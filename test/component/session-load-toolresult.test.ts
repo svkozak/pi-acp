@@ -133,6 +133,7 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
     assert.deepEqual(bashResult?._meta?.terminal_output, { terminal_id: 'call_bash', data: 'x' })
     const read = calls.find(u => u.toolCallId === 'call_read')
     assert.ok(read)
+    assert.equal(read.title, 'read README.md')
     assert.deepEqual(read.rawInput, { path: 'README.md' })
     assert.deepEqual(read.locations, [{ path: resolve('/tmp/project', 'README.md') }])
     assert.equal(read.status, 'in_progress')
@@ -141,6 +142,7 @@ test('PiAcpAgent: loadSession takes replayed tool arguments from the assistant t
     assert.deepEqual(readResult?.content, [{ type: 'content', content: { type: 'text', text: 'y' } }])
     const slice = calls.find(u => u.toolCallId === 'call_slice')
     assert.ok(slice)
+    assert.equal(slice.title, 'read README.md (from line 40)')
     assert.deepEqual(slice.locations, [{ path: resolve('/tmp/project', 'README.md'), line: 40 }])
   } finally {
     PiRpcProcess.spawn = originalSpawn
