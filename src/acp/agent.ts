@@ -54,6 +54,8 @@ import {
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
 import { parseCommandArgs } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
+import { setMcpServers, spawnPi } from './mcp-servers.js'
+import { MCP_SERVERS_COMMAND } from './pi-mcp-bridge.js'
 import { parsePiCommands, toAvailableCommands, type PiCommand } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { toPromptError } from './prompt-error.js'
@@ -128,7 +130,8 @@ const PI_COMMANDS_TIMEOUT_MS = 5_000
 /** Lists pi's extension commands, prompt templates and skills; null if pi can't. */
 async function listPiCommands(proc: PiRpcProcess): Promise<PiCommand[] | null> {
   try {
-    return parsePiCommands(await proc.getCommands(PI_COMMANDS_TIMEOUT_MS))
+    const commands = parsePiCommands(await proc.getCommands(PI_COMMANDS_TIMEOUT_MS))
+    return commands.filter(command => command.name !== MCP_SERVERS_COMMAND)
   } catch {
     return null
   }
@@ -148,6 +151,7 @@ function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableC
   return out
 }
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 const pkg = readNearestPackageJson(import.meta.url)
 
@@ -285,11 +289,10 @@ export class PiAcpAgent {
 
       let proc: PiRpcProcess
       try {
-        proc = await PiRpcProcess.spawn({
-          cwd,
-          sessionPath: stored.sessionFile,
-          piCommand: process.env.PI_ACP_PI_COMMAND
-        })
+        proc = await spawnPi(
+          { cwd, sessionPath: stored.sessionFile, piCommand: process.env.PI_ACP_PI_COMMAND },
+          opts?.mcpServers ?? []
+        )
       } catch (e: any) {
         if (e?.name === 'PiRpcSpawnError') {
           throw RequestError.internalError({ code: e?.code }, String(e?.message ?? e))
@@ -344,7 +347,7 @@ export class PiAcpAgent {
       _meta: { steering: { supported: true } },
       agentCapabilities: {
         loadSession: true,
-        mcpCapabilities: { http: false, sse: false },
+        mcpCapabilities: { http: true, sse: false },
         promptCapabilities: {
           image: true,
           audio: false,
@@ -381,7 +384,6 @@ export class PiAcpAgent {
       checkForUpdates && version ? buildUpdateNotice(version) : null
     )
 
-    // Pi doesn't support mcpServers, but we accept and store.
     const session = await this.sessions.create({
       cwd: params.cwd,
       mcpServers: params.mcpServers,
@@ -1102,8 +1104,13 @@ export class PiAcpAgent {
     // commands reliably. (Some clients may call session/load when restoring from history.)
     const freshFork = this.freshForks.delete(params.sessionId)
     const live = this.sessions.maybeGet(params.sessionId)
-    const reattach =
-      (!opts.replayHistory || freshFork) && live !== undefined && !live.isClosed && live.cwd === params.cwd
+    let reattach = (!opts.replayHistory || freshFork) && live !== undefined && !live.isClosed && live.cwd === params.cwd
+    const mcpServers = params.mcpServers ?? []
+    if (reattach && live && !isDeepStrictEqual(live.mcpServers, mcpServers)) {
+      if (await setMcpServers(live.proc, mcpServers).catch(() => false)) live.mcpServers = mcpServers
+      // Only a new pi process can load the bridge, but don't interrupt a turn for that.
+      else reattach = live.isRunning
+    }
     if (!reattach) this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
@@ -1119,7 +1126,7 @@ export class PiAcpAgent {
         ? live
         : await this.restoreSession(params.sessionId, {
             cwd: params.cwd,
-            mcpServers: params.mcpServers,
+            mcpServers,
             announce: false
           })
     const proc = session.proc
@@ -1318,11 +1325,14 @@ export class PiAcpAgent {
     let proc: PiRpcProcess | null = null
     let forkFile: string | null = null
     try {
-      proc = await PiRpcProcess.spawn({
-        cwd: params.cwd,
-        fork: { sessionPath: source.sessionFile, sessionId: forkId },
-        piCommand: process.env.PI_ACP_PI_COMMAND
-      })
+      proc = await spawnPi(
+        {
+          cwd: params.cwd,
+          fork: { sessionPath: source.sessionFile, sessionId: forkId },
+          piCommand: process.env.PI_ACP_PI_COMMAND
+        },
+        params.mcpServers ?? []
+      )
       const state = (await proc.getState()) as { sessionId?: unknown; sessionFile?: unknown } | null
       forkFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
       if (state?.sessionId !== forkId || !forkFile || forkFile === source.sessionFile) {

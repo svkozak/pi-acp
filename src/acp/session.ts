@@ -21,6 +21,7 @@ import {
 import { toPromptError } from './prompt-error.js'
 import { buildExtensionUiForm, type FormElicitationSupport } from './extension-ui-form.js'
 import { SessionStore } from './session-store.js'
+import { spawnPi } from './mcp-servers.js'
 import {
   bashCommand,
   bashExitCode,
@@ -299,10 +300,7 @@ export class SessionManager {
     // so sessions are visible to the regular `pi` CLI.
     let proc: PiRpcProcess
     try {
-      proc = await PiRpcProcess.spawn({
-        cwd: params.cwd,
-        piCommand: params.piCommand
-      })
+      proc = await spawnPi({ cwd: params.cwd, piCommand: params.piCommand }, params.mcpServers)
     } catch (e) {
       if (e instanceof PiRpcSpawnError) {
         throw RequestError.internalError({ code: e.code }, e.message)
@@ -375,7 +373,7 @@ export class SessionManager {
 export class PiAcpSession {
   readonly sessionId: string
   readonly cwd: string
-  readonly mcpServers: McpServer[]
+  mcpServers: McpServer[]
 
   private startupInfo: string | null = null
   private announced: boolean
