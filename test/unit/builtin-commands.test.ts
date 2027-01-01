@@ -74,9 +74,9 @@ test('PiAcpAgent: a slash command typed after spaces reaches pi as a command, as
   const sent: string[] = []
   const session = {
     sessionId: 's1',
-    async prompt(message: string) {
+    async promptWithUsage(message: string) {
       sent.push(message)
-      return 'end_turn' as const
+      return { stopReason: 'end_turn' as const }
     }
   }
   const agent = new PiAcpAgent(asAgentConn(conn))

@@ -1031,9 +1031,12 @@ export class PiAcpAgent {
       }
     }
 
-    return {
-      stopReason: await session.prompt(commandText(message), images, promptToSessionTitle(params.prompt) ?? undefined)
-    }
+    const { stopReason, usage } = await session.promptWithUsage(
+      commandText(message),
+      images,
+      promptToSessionTitle(params.prompt) ?? undefined
+    )
+    return { stopReason, ...(usage ? { usage } : {}) }
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {

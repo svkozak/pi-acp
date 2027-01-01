@@ -35,9 +35,9 @@ test('PiAcpAgent: prompt auto-restores a missing session from SessionStore', asy
     cwd: params.cwd,
     proc: params.proc,
     announce() {},
-    async prompt(message: string, images: unknown[]) {
+    async promptWithUsage(message: string, images: unknown[]) {
       promptCalls.push({ message, images })
-      return 'end_turn'
+      return { stopReason: 'end_turn' as const }
     },
     async cancel() {}
   }))

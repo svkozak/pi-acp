@@ -5,7 +5,8 @@ import type {
   SessionUpdate,
   ToolCallContent,
   ToolCallLocation,
-  ToolKind
+  ToolKind,
+  Usage
 } from '@agentclientprotocol/sdk/unstable'
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClient } from './connection.js'
@@ -62,14 +63,30 @@ type SessionCreateParams = {
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
 
+export type PromptResult = {
+  stopReason: StopReason
+  usage?: Usage
+}
+
+type TokenTotals = {
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  total: number
+}
+
+const ZERO_TOKEN_TOTALS: TokenTotals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+
 type PendingTurn = {
   modelStarted: boolean
   title?: string
   // pi reported agent_settled; a later agent_start is a run pi started on its own.
   piSettled?: boolean
+  settled?: boolean
   error?: Error
   completionReason: 'end_turn' | 'max_tokens'
-  resolve: (reason: StopReason) => void
+  resolve: (result: PromptResult) => void
   reject: (err: unknown) => void
 }
 
@@ -77,7 +94,7 @@ type QueuedTurn = {
   message: string
   images: unknown[]
   title?: string
-  resolve: (reason: StopReason) => void
+  resolve: (result: PromptResult) => void
   reject: (err: unknown) => void
 }
 
@@ -90,6 +107,36 @@ const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
 const EXTENSION_UI_RAW_INPUT_KEYS = ['title', 'message', 'options', 'placeholder', 'prefill'] as const
 const CHOICE_OPTION_PREFIX = 'choice-'
 const METHOD_NOT_FOUND = -32601
+
+function toTokenTotals(tokens: PiSessionStats['tokens']): TokenTotals | null {
+  if (!tokens || typeof tokens !== 'object') return null
+  const count = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+  const input = count(tokens.input) ?? 0
+  const output = count(tokens.output) ?? 0
+  const cacheRead = count(tokens.cacheRead) ?? 0
+  const cacheWrite = count(tokens.cacheWrite) ?? 0
+  const total = count(tokens.total) ?? input + output + cacheRead + cacheWrite
+  return { input, output, cacheRead, cacheWrite, total }
+}
+
+/** Per-turn token usage as the delta between two cumulative snapshots. */
+function toTurnUsage(before: TokenTotals, after: TokenTotals): Usage | null {
+  const delta = (next: number, prev: number) => Math.max(0, next - prev)
+  const inputTokens = delta(after.input, before.input)
+  const outputTokens = delta(after.output, before.output)
+  const cachedReadTokens = delta(after.cacheRead, before.cacheRead)
+  const cachedWriteTokens = delta(after.cacheWrite, before.cacheWrite)
+  const totalTokens = delta(after.total, before.total)
+  if (!inputTokens && !outputTokens && !cachedReadTokens && !cachedWriteTokens && !totalTokens) return null
+  return {
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    ...(cachedReadTokens ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens ? { cachedWriteTokens } : {})
+  }
+}
 
 /**
  * Map pi's `stats.contextUsage` to an ACP `usage_update`. Returns null whenever pi
@@ -364,6 +411,7 @@ export class SessionManager {
       conn: params.conn,
       autoTitle: false,
       announced: false,
+      restored: true,
       formElicitation: params.formElicitation
     })
 
@@ -459,6 +507,10 @@ export class PiAcpSession {
   // Bumped when the context changes; a stats request started at the current version is current.
   private usageVersion = 0
   private currentUsageRequest: { version: number; done: Promise<void> } | null = null
+  // Cumulative session tokens from the last stats response; null until known on a restored session.
+  private cumulativeTokens: TokenTotals | null
+  private turnStartTokens: TokenTotals | null = null
+  private turnBaselinePromise: Promise<TokenTotals | null> | null = null
 
   // Some providers send reasoning after the answer has started, and pi appends it to the message's
   // thinking block. Clients render chunks in arrival order, so that would split the thought block
@@ -480,6 +532,8 @@ export class PiAcpSession {
     autoTitle?: boolean
     /** False until the client knows the session; see announce(). */
     announced?: boolean
+    /** A process resuming prior history, so cumulative tokens must be read before the first turn. */
+    restored?: boolean
     formElicitation?: FormElicitationSupport
   }) {
     this.sessionId = opts.sessionId
@@ -490,6 +544,7 @@ export class PiAcpSession {
     this.initialTitlePending = opts.autoTitle ?? false
     this.announced = opts.announced ?? true
     if (this.announced) this.announcedSignal.resolve()
+    this.cumulativeTokens = opts.restored ? null : { ...ZERO_TOKEN_TOTALS }
     this.formElicitation = opts.formElicitation ?? { enabled: false }
 
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
@@ -515,7 +570,7 @@ export class PiAcpSession {
     const delivered = this.flushEmits()
     for (const turn of turns) {
       if (error) void delivered.then(() => turn.reject(error))
-      else turn.resolve('cancelled')
+      else turn.resolve({ stopReason: 'cancelled' })
     }
   }
 
@@ -547,6 +602,10 @@ export class PiAcpSession {
   }
 
   async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
+    return (await this.promptWithUsage(message, images, title)).stopReason
+  }
+
+  async promptWithUsage(message: string, images: unknown[] = [], title?: string): Promise<PromptResult> {
     if (this.terminalError) throw this.terminalError
     if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
     // A prompt that arrives while session/load replays history runs once the session is announced,
@@ -556,9 +615,9 @@ export class PiAcpSession {
       await this.announcedSignal.promise
       if (this.terminalError) throw this.terminalError
       if (this.disposed) throw RequestError.invalidParams(`Session is closed: ${this.sessionId}`)
-      if (this.cancelCount !== cancelCount) return 'cancelled'
+      if (this.cancelCount !== cancelCount) return { stopReason: 'cancelled' }
     }
-    const turnPromise = new Promise<StopReason>((resolve, reject) => {
+    const turnPromise = new Promise<PromptResult>((resolve, reject) => {
       const queued: QueuedTurn = { message, images, title, resolve, reject }
 
       // If a turn is already running, enqueue.
@@ -617,7 +676,7 @@ export class PiAcpSession {
 
     if (this.turnQueue.length) {
       const queued = this.turnQueue.splice(0, this.turnQueue.length)
-      for (const t of queued) t.resolve('cancelled')
+      for (const t of queued) t.resolve({ stopReason: 'cancelled' })
 
       this.emit({
         sessionUpdate: 'agent_message_chunk',
@@ -863,7 +922,10 @@ export class PiAcpSession {
     try {
       // Older/stubbed pi processes may not expose the stats RPC at all.
       if (typeof this.proc.getSessionStats !== 'function') return
-      const update = toUsageUpdate(await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS))
+      const stats = await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS)
+      const tokens = toTokenTotals(stats?.tokens)
+      if (tokens) this.cumulativeTokens = tokens
+      const update = toUsageUpdate(stats)
       const key = update && JSON.stringify(update)
       if (!update || key === this.lastUsageUpdate) return
       this.lastUsageUpdate = key
@@ -893,12 +955,23 @@ export class PiAcpSession {
       this.settleTurns(turn.error)
       return
     }
+    if (turn.settled) return
+    turn.settled = true
 
     const reason: StopReason = this.cancelRequested ? 'cancelled' : turn.completionReason
-    turn.resolve(reason)
+    const usage = await this.turnUsage()
+    turn.resolve({ stopReason: reason, ...(usage ? { usage } : {}) })
     this.pendingTurn = null
     // A run pi started while this turn settled (e.g. from an agent_settled hook) goes first.
     if (!this.untrackedRun) this.startNextQueuedTurn()
+  }
+
+  private async turnUsage(): Promise<Usage | undefined> {
+    const after = this.cumulativeTokens
+    if (!after) return undefined
+    const before = this.turnStartTokens ?? (this.turnBaselinePromise ? await this.turnBaselinePromise : null)
+    if (!before) return undefined
+    return toTurnUsage(before, after) ?? undefined
   }
 
   private startNextQueuedTurn(): void {
@@ -1011,6 +1084,13 @@ export class PiAcpSession {
 
   private startTurn(t: QueuedTurn): void {
     this.cancelRequested = false
+    this.turnStartTokens = this.cumulativeTokens
+    this.turnBaselinePromise = this.turnStartTokens
+      ? null
+      : this.proc
+          .getSessionStats(SESSION_STATS_TIMEOUT_MS)
+          .then(stats => toTokenTotals(stats?.tokens))
+          .catch(() => null)
 
     const turn: PendingTurn = {
       modelStarted: false,
