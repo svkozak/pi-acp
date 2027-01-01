@@ -6,8 +6,15 @@ export type PiImage = {
   data: string
 }
 
+function isAssistantVisible(block: ContentBlock): boolean {
+  const audience = block.annotations?.audience
+  if (!Array.isArray(audience) || audience.length === 0) return true
+  return audience.includes('assistant')
+}
+
 export function promptToSessionTitle(blocks: ContentBlock[]): string | null {
   const normalized = blocks
+    .filter(isAssistantVisible)
     .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
     .map(block => block.text)
     .join(' ')
@@ -26,6 +33,8 @@ export function promptToPiMessage(blocks: ContentBlock[]): {
   const images: PiImage[] = []
 
   for (const b of blocks) {
+    if (!isAssistantVisible(b)) continue
+
     switch (b.type) {
       case 'text':
         message += b.text
