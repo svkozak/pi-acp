@@ -261,3 +261,51 @@ test('an input form waits until the client knows the session', async () => {
   assert.equal(conn.elicitationRequests.length, 1)
   assert.deepEqual(proc.extensionUiResponses, [{ id: 'u18', value: 'x' }])
 })
+
+test('session/cancel revokes an in-flight extension confirm permission approval', async () => {
+  const { conn, proc, session } = setup({ enabled: false })
+  let resolvePermission!: (res: { outcome: { outcome: 'selected'; optionId: string } }) => void
+  conn.requestPermission = async () =>
+    new Promise(resolve => {
+      resolvePermission = resolve
+    })
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'u-cancel-perm',
+    method: 'confirm',
+    title: 'Run?',
+    message: 'Proceed?'
+  })
+  await tick()
+
+  await session.cancel()
+  resolvePermission({ outcome: { outcome: 'selected', optionId: 'yes' } })
+  await tick()
+
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'u-cancel-perm', cancelled: true }])
+})
+
+test('session/cancel revokes an in-flight extension form elicitation approval', async () => {
+  const { conn, proc, session } = setup({ enabled: true })
+  let resolveElicitation!: (res: { action: 'accept'; content: { value: boolean } }) => void
+  conn.createElicitation = async () =>
+    new Promise(resolve => {
+      resolveElicitation = resolve
+    })
+
+  proc.emit({
+    type: 'extension_ui_request',
+    id: 'u-cancel-form',
+    method: 'confirm',
+    title: 'Run?',
+    message: 'Proceed?'
+  })
+  await tick()
+
+  await session.cancel()
+  resolveElicitation({ action: 'accept', content: { value: true } })
+  await tick()
+
+  assert.deepEqual(proc.extensionUiResponses, [{ id: 'u-cancel-form', cancelled: true }])
+})

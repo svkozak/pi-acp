@@ -1599,7 +1599,12 @@ export class PiAcpSession {
       return null
     }
 
+    const cancelBefore = this.cancelCount
     await this.flushEmits()
+    if (this.disposed || this.terminalError || this.cancelCount !== cancelBefore) {
+      if (!this.disposed) await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return false
+    }
     let res: Awaited<ReturnType<AcpClient['createElicitation']>>
     try {
       res = await this.conn.createElicitation(form.request)
@@ -1609,7 +1614,12 @@ export class PiAcpSession {
         this.formElicitation.enabled = false
         return null
       }
-      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      if (!this.disposed) await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return false
+    }
+
+    if (this.disposed || this.terminalError || this.cancelCount !== cancelBefore) {
+      if (!this.disposed) await this.proc.sendExtensionUiResponse({ id, cancelled: true })
       return false
     }
 
@@ -1670,16 +1680,26 @@ export class PiAcpSession {
     ev: PiRpcEvent,
     options: PermissionOption[]
   ): Promise<PermissionResponse | null> {
+    const cancelBefore = this.cancelCount
     // Show the text leading up to the dialog before the dialog itself.
     await this.flushEmits()
+    if (this.disposed || this.terminalError || this.cancelCount !== cancelBefore) {
+      if (!this.disposed) await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      return null
+    }
     try {
-      return await this.conn.requestPermission({
+      const response = await this.conn.requestPermission({
         sessionId: this.sessionId,
         toolCall: extensionUiToolCall(id, ev),
         options
       })
+      if (this.disposed || this.terminalError || this.cancelCount !== cancelBefore) {
+        if (!this.disposed) await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+        return null
+      }
+      return response
     } catch {
-      await this.proc.sendExtensionUiResponse({ id, cancelled: true })
+      if (!this.disposed) await this.proc.sendExtensionUiResponse({ id, cancelled: true })
       return null
     }
   }
